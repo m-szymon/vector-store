@@ -1276,9 +1276,10 @@ async fn cdc_indexing_lag_metric_exported(actors: Arc<TestActors>) {
     // The ANN query above does not prove it: it may be served by another vector-store.
     // Only the series of this index and the node scraped do: the histogram's header may come
     // from another test's index, and the series is exported with a count of 0 before the
-    // change is applied to the index.
+    // change is applied to the index. The fine reader's series: it indexes the change within
+    // the latency waited for above.
     let count_prefix = format!(
-        r#"indexing_lag_seconds_count{{index_name="{}",keyspace="{}"}} "#,
+        r#"indexing_lag_seconds_count{{index_name="{}",keyspace="{}",reader="fine"}} "#,
         index.index.as_ref(),
         keyspace.as_ref()
     );
