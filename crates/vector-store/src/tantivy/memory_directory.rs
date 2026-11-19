@@ -265,7 +265,7 @@ mod tests {
         // On a blocking thread, as on a worker.
         let inner = Arc::clone(&index.reader.inner);
         let reloaded = tokio::task::spawn_blocking(move || {
-            inner.reload();
+            inner.reload().unwrap();
             Instant::now()
         })
         .await
