@@ -213,6 +213,22 @@ impl Writer {
         self.uncommitted_docs_in_progress_guards.len()
     }
 
+    /// Re-adds `docs` under fresh opstamps after deleting whatever carried their terms: the delete
+    /// applies to documents added before it, so the new copy survives. For moving rows between
+    /// segments; nothing in progress is attached, since the rows were already indexed.
+    pub(crate) fn rewrite_documents(
+        &mut self,
+        docs: impl IntoIterator<Item = (tantivy::Term, TantivyDocument)>,
+    ) -> tantivy::Result<usize> {
+        let mut count = 0;
+        for (term, doc) in docs {
+            self.writer.delete_term(term);
+            self.writer.add_document(doc)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Asks the writer to merge `segments`. The merge runs on Tantivy's own thread; the returned
     /// future only reports its outcome and can be dropped.
     pub(crate) fn merge(
@@ -250,12 +266,16 @@ struct ReaderInner {
     reader: tantivy::IndexReader,
     key: IndexKey,
     reload_state: Mutex<ReloadState>,
+    // Held across a reload, so that the reload task and a caller reloading on its own
+    // (`Index::commit_and_reload`) never store an older searcher or opstamp after a newer one.
+    reloading: Mutex<()>,
     worker: async_channel::Sender<Worker>,
 }
 
 impl ReaderInner {
     /// Reloads the reader and drops the guards of the committed documents it made searchable.
-    fn reload(&self) {
+    fn reload(&self) -> tantivy::Result<()> {
+        let _reloading = self.reloading.lock().unwrap();
         // The index meta holds the opstamp of its last commit, so a reload after reading it
         // serves at least that commit.
         let reloaded = self.index.load_metas().and_then(|meta| {
@@ -270,10 +290,12 @@ impl ReaderInner {
                 reload_state
                     .unsearchable_docs
                     .retain(|committed, _| *committed > opstamp);
+                Ok(())
             }
             Err(err) => {
                 reload_state.reload_failed = true;
                 error!("tantivy: failed to reload reader for {}: {err}", self.key);
+                Err(err)
             }
         }
     }
@@ -284,7 +306,7 @@ impl ReaderInner {
         let inner = Arc::clone(self);
         self.worker
             .spawn_blocking(move || {
-                inner.reload();
+                _ = inner.reload();
                 _ = done_tx.send(());
             })
             .await;
@@ -308,6 +330,7 @@ impl Reader {
             reader,
             key: key.clone(),
             reload_state: Mutex::new(ReloadState::default()),
+            reloading: Mutex::new(()),
             worker,
         });
         let (reload_tx, mut reload_rx) = watch::channel(());
@@ -409,6 +432,8 @@ struct WriteSession<E> {
     loans: VecDeque<std::sync::mpsc::SyncSender<WriterGuard>>,
     // Whether a tick asked for the flush: it then commits what an earlier commit failed to.
     ticked: bool,
+    // Whether the writer is applying changes or is lent right now.
+    busy: bool,
     // Whether the session that runs has not ended by itself yet: one dropped as it waits
     // finds this set.
     cut_off: bool,
@@ -434,6 +459,8 @@ pub(crate) struct Index<E = ()> {
     commit_threshold: AtomicUsize,
     /// Makes the merge policy of each writer of the index, in place of Tantivy's default.
     merge_policy: OnceLock<fn() -> Box<dyn MergePolicy>>,
+    /// Whether the writer was left with uncommitted documents when it was last looked at.
+    uncommitted: AtomicBool,
     /// Set by a kind of index that still needs the writer -- merges it asked for are
     /// running, or it is about to borrow the writer again: the write session keeps the writer
     /// although nothing waits to be written.
@@ -506,6 +533,7 @@ impl<E> Index<E> {
                 mutations: Vec::new(),
                 loans: VecDeque::new(),
                 ticked: false,
+                busy: false,
                 cut_off: false,
                 state: WriteSessionState::Idle,
             }),
@@ -515,6 +543,7 @@ impl<E> Index<E> {
             opened: AtomicBool::new(false),
             commit_threshold: AtomicUsize::new(MAX_UNCOMMITTED_THRESHOLD),
             merge_policy: OnceLock::new(),
+            uncommitted: AtomicBool::new(false),
             keep_writer: AtomicBool::new(false),
             #[cfg(test)]
             threads: OnceLock::new(),
@@ -530,6 +559,21 @@ impl<E> Index<E> {
         _ = self.merge_policy.set(policy);
     }
 
+    /// Whether changes wait to be written or the writer holds uncommitted documents, or None
+    /// while the writer is at work. Never waits for the writer: the actors ask on their ticks,
+    /// and a writer lent for seconds -- a pattern index moving rows between segments -- would
+    /// stop an actor answering anything.
+    pub(crate) fn has_uncommitted_docs(&self) -> Option<bool> {
+        let session = self.session.lock().unwrap();
+        if !session.mutations.is_empty() {
+            return Some(true);
+        }
+        if session.busy {
+            return None;
+        }
+        Some(self.uncommitted.load(Ordering::Relaxed))
+    }
+
     /// Whether the handle of the index was dropped.
     fn is_closed(&self) -> bool {
         self.opened.load(Ordering::Relaxed) && self.handle.is_closed()
@@ -541,6 +585,12 @@ impl<E> Index<E> {
             std::future::pending::<()>().await;
         }
         self.handle.closed().await;
+    }
+
+    /// Says what the writer holds, for those that do not have it.
+    fn note(&self, writer: &Writer) {
+        self.uncommitted
+            .store(writer.has_uncommitted_docs(), Ordering::Relaxed);
     }
 
     /// Commits `writer` and hands the guards of what it wrote to the reader.
@@ -590,6 +640,16 @@ impl<E> Index<E> {
         if writer.has_uncommitted_docs() {
             self.commit(writer);
         }
+        self.note(writer);
+    }
+
+    /// Commits `writer` and reloads the reader before returning, for a caller that has to read
+    /// what it has just committed rather than wait for the reload task.
+    pub(crate) fn commit_and_reload(&self, writer: &mut Writer) -> tantivy::Result<()> {
+        let (commit_opstamp, guards) = writer.commit()?;
+        self.reader
+            .drop_guards_when_searchable(commit_opstamp, guards);
+        self.reader.inner.reload()
     }
 }
 
@@ -651,6 +711,7 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
     let end = |index: &Index<E>| {
         let mut session = index.session.lock().unwrap();
         session.state = WriteSessionState::Idle;
+        session.busy = false;
         session.cut_off = false;
         session.loans.clear();
     };
@@ -662,6 +723,7 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
             let mut session = self.0.session.lock().unwrap();
             if session.cut_off {
                 session.state = WriteSessionState::Idle;
+                session.busy = false;
                 session.cut_off = false;
                 session.loans.clear();
             }
@@ -707,6 +769,7 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                 session.state = WriteSessionState::Running;
                 let mutations = mem::take(&mut session.mutations);
                 let tick = mem::take(&mut session.ticked);
+                session.busy = !mutations.is_empty() || tick;
                 (mutations, tick)
             };
             if !mutations.is_empty() || (tick && writer.has_uncommitted_docs()) {
@@ -729,7 +792,9 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
 
             let loan = {
                 let mut session = index.session.lock().unwrap();
-                session.loans.pop_front()
+                let loan = session.loans.pop_front();
+                session.busy = loan.is_some();
+                loan
             };
             if let Some(loan) = loan {
                 let (back_tx, back_rx) = oneshot::channel();
@@ -748,6 +813,8 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                     // The caller is gone.
                     Err(std::sync::mpsc::SendError(mut lent)) => lent.writer.take().unwrap(),
                 };
+                index.note(&writer);
+                index.session.lock().unwrap().busy = false;
                 // What came meanwhile is applied before the writer is lent again.
                 continue;
             }
@@ -782,14 +849,18 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
         let closed = index.is_closed();
         // A session that gives way may leave merges running, and finishing the writer
         // waits for them. The merges of a closed index are abandoned.
-        let finished = tokio::task::spawn_blocking(move || {
-            let (writer, threads) = writer.into_parts();
-            if closed {
-                return Ok(());
+        let finished = tokio::task::spawn_blocking({
+            let index = Arc::clone(&index);
+            move || {
+                index.note(&writer);
+                let (writer, threads) = writer.into_parts();
+                if closed {
+                    return Ok(());
+                }
+                let finished = writer.wait_merging_threads();
+                drop(threads);
+                finished
             }
-            let finished = writer.wait_merging_threads();
-            drop(threads);
-            finished
         });
         if let Ok(Err(err)) = finished.await {
             error!("tantivy: failed to stop writer for {key}: {err}");
