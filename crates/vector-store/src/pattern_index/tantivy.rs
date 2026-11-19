@@ -1587,6 +1587,10 @@ fn repair_step(state: &Arc<PatternIndexState>) -> anyhow::Result<bool> {
         state
             .commit_and_reload(&mut writer)
             .map_err(|e| anyhow!("pattern: failed to commit a repair: {e}"))?;
+        // The writes that waited through this hold are applied before the writer is lent
+        // again.
+        drop(searcher);
+        drop(writer);
     }
     let part_count = ranges.len();
 

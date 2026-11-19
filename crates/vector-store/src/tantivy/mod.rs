@@ -1182,10 +1182,11 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
-    use tantivy::directory::INDEX_WRITER_LOCK;
+
+    use tantivy::schema::STORED;
     use tantivy::schema::TEXT;
     use tantivy::tokenizer::SimpleTokenizer;
+    use tantivy::tokenizer::TextAnalyzer;
 
     use super::test_support::make_index_key;
     use super::test_support::make_memory_actor;
@@ -1193,6 +1194,8 @@ mod tests {
     use super::*;
     use crate::table::MockTableSearch;
     use crate::worker;
+    use rstest::rstest;
+    use tantivy::directory::INDEX_WRITER_LOCK;
 
     const TEST_COMMIT_THRESHOLD: usize = 3;
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
@@ -1362,5 +1365,57 @@ mod tests {
         }
 
         assert!((1..=cap).contains(&peak), "{peak} writers alive at once");
+    }
+
+    /// The writer of `index`, lent to a test on a thread of the runtime: the thread is given
+    /// up for the wait, so that the write session can run.
+    fn borrow<E: Send + Sync + 'static>(index: &Arc<Index<E>>) -> WriterGuard {
+        tokio::task::block_in_place(|| index.lock_writer().unwrap())
+    }
+
+    /// A change that comes while the writer is lent does not wait for it: it stays in the
+    /// buffer, and the write session applies it, after the changes that came before, as the
+    /// writer is given back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_that_comes_while_the_writer_is_lent_is_applied_as_it_is_given_back() {
+        let mut schema = Schema::builder();
+        schema.add_u64_field("primary_id", INDEXED | STORED | FAST);
+        schema.add_text_field("text", TEXT | STORED);
+        let index = Arc::new(
+            Index::new(
+                schema.build(),
+                "default",
+                TextAnalyzer::from(SimpleTokenizer::default()),
+                &make_index_key(),
+                crate::worker::new(),
+            )
+            .unwrap(),
+        );
+        index.commit_threshold.store(4, Ordering::Relaxed);
+        let add = |id: u64, text: &'static str| Mutation::Add {
+            primary_id: id.into(),
+            make_doc: Box::new(move |index: &Index| create_doc(&index.schema, id.into(), text)),
+            in_progress: AsyncInProgress::none(),
+        };
+        let push = |mutation| index.session.lock().unwrap().mutations.push(mutation);
+        let held = borrow(&index);
+        push(add(1, "old"));
+        push(Mutation::Remove {
+            primary_id: 1.into(),
+            in_progress: AsyncInProgress::none(),
+        });
+        push(add(1, "new"));
+        assert_eq!(held.uncommitted_docs(), 0);
+        assert_eq!(index.has_uncommitted_docs(), Some(true));
+        drop(held);
+        // The buffer is applied and committed before the writer is lent again.
+        assert_eq!(borrow(&index).uncommitted_docs(), 0);
+        index.reader.inner.reload().unwrap();
+        assert_eq!(index.reader.searcher().num_docs(), 1);
+        push(add(2, "two"));
+        index.flush(false);
+        drop(borrow(&index));
+        index.reader.inner.reload().unwrap();
+        assert_eq!(index.reader.searcher().num_docs(), 2);
     }
 }
