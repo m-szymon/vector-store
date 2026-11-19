@@ -194,7 +194,7 @@ impl ReaderInner {
         let (done_tx, done_rx) = oneshot::channel();
         let inner = Arc::clone(self);
         self.worker
-            .spawn_blocking(move || {
+            .spawn_indexing_blocking(move || {
                 _ = inner.reload();
                 _ = done_tx.send(());
             })
@@ -490,7 +490,7 @@ fn spawn_mutations<E: Send + Sync + 'static>(
             let index = Arc::clone(&index);
             let key = key.clone();
             worker
-                .spawn_blocking(move || {
+                .spawn_indexing_blocking(move || {
                     apply(&index, &key, batch, commit_threshold);
                     _ = done_tx.send(());
                 })
@@ -635,7 +635,7 @@ where
                 let index = Arc::clone(index);
                 let key = self.key.clone();
                 self.worker
-                    .spawn_blocking(move || commit(&index, &key))
+                    .spawn_indexing_blocking(move || commit(&index, &key))
                     .await;
             } else if index.reader.needs_reload() {
                 index.reader.request_reload();
