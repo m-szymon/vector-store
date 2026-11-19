@@ -332,7 +332,7 @@ impl ReaderInner {
         let (done_tx, done_rx) = oneshot::channel();
         let inner = Arc::clone(self);
         self.worker
-            .spawn_blocking(move || {
+            .spawn_indexing_blocking(move || {
                 _ = inner.reload();
                 _ = done_tx.send(());
             })
@@ -802,7 +802,7 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
             if !mutations.is_empty() || (tick && writer.has_uncommitted_docs()) {
                 let (done_tx, done_rx) = oneshot::channel();
                 worker
-                    .spawn_blocking({
+                    .spawn_indexing_blocking({
                         let index = Arc::clone(&index);
                         move || {
                             index.apply(&mut writer, mutations, commit_threshold);
