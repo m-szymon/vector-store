@@ -20,6 +20,10 @@ name = "pipeline"
 harness = false
 required-features = ["in-progress"]
 
+[[bench]]
+name = "pattern_probe"
+harness = false
+
 [features]
 default = []
 dev-tools = []
