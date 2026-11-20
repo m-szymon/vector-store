@@ -1208,6 +1208,33 @@ impl DbDriver for DbBasic {
         table.clustering_key.iter().cloned()
     }
 
+    fn uses_murmur3(&self, _table: &Self::Table) -> bool {
+        true
+    }
+
+    /// Every key column of the table as ascending: the tables of these tests declare no order.
+    async fn clustering_order(
+        &self,
+        session: &Self::Session,
+        keyspace: &KeyspaceName,
+        table: &TableName,
+    ) -> anyhow::Result<HashMap<ColumnName, bool>> {
+        assert!(session.is_compatible_with_db(self));
+        let db = self.0.read().unwrap();
+        Ok(db
+            .keyspaces
+            .get(keyspace)
+            .and_then(|keyspace| keyspace.tables.get(table))
+            .map(|table| {
+                table
+                    .primary_keys
+                    .iter()
+                    .map(|column| (column.clone(), false))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn columns<'a>(
         &self,
         table: &'a Self::Table,
