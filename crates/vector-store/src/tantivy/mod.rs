@@ -11,8 +11,6 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -50,7 +48,7 @@ use crate::worker::WorkerExt;
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 
-struct Writer {
+pub(crate) struct Writer {
     writer: IndexWriter,
     // Handed to the reader on commit, which holds them until the documents are searchable.
     uncommitted_docs_in_progress_guards: Vec<AsyncInProgress>,
@@ -96,6 +94,10 @@ impl Writer {
         ))
     }
 
+    fn has_uncommitted_docs(&self) -> bool {
+        self.uncommitted_docs() > 0
+    }
+
     fn uncommitted_docs(&self) -> usize {
         self.uncommitted_docs_in_progress_guards.len()
     }
@@ -124,12 +126,16 @@ struct ReaderInner {
     reader: tantivy::IndexReader,
     key: IndexKey,
     reload_state: Mutex<ReloadState>,
+    // Held across a reload, so that the reload task and a caller reloading on its own
+    // (`Index::commit_and_reload`) never store an older searcher or opstamp after a newer one.
+    reloading: Mutex<()>,
     worker: async_channel::Sender<Worker>,
 }
 
 impl ReaderInner {
     /// Reloads the reader and drops the guards of the committed documents it made searchable.
-    fn reload(&self) {
+    fn reload(&self) -> tantivy::Result<()> {
+        let _reloading = self.reloading.lock().unwrap();
         // The index meta holds the opstamp of its last commit, so a reload after reading it
         // serves at least that commit.
         let reloaded = self.index.load_metas().and_then(|meta| {
@@ -144,10 +150,12 @@ impl ReaderInner {
                 reload_state
                     .unsearchable_docs
                     .retain(|committed, _| *committed > opstamp);
+                Ok(())
             }
             Err(err) => {
                 reload_state.reload_failed = true;
                 error!("tantivy: failed to reload reader for {}: {err}", self.key);
+                Err(err)
             }
         }
     }
@@ -158,7 +166,7 @@ impl ReaderInner {
         let inner = Arc::clone(self);
         self.worker
             .spawn_blocking(move || {
-                inner.reload();
+                _ = inner.reload();
                 _ = done_tx.send(());
             })
             .await;
@@ -182,6 +190,7 @@ impl Reader {
             reader,
             key: key.clone(),
             reload_state: Mutex::new(ReloadState::default()),
+            reloading: Mutex::new(()),
             worker,
         });
         let (reload_tx, mut reload_rx) = watch::channel(());
@@ -237,12 +246,14 @@ impl Reader {
     }
 }
 
-pub(crate) struct Index {
+/// A tantivy index with its writer and reader, and `state`: whatever a kind of index keeps
+/// alongside, such as caches of per-segment data. The full-text index keeps nothing.
+pub(crate) struct Index<E = ()> {
     pub(crate) index: tantivy::Index,
     writer: RwLock<Writer>,
-    needs_commit: AtomicBool,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
+    pub(crate) state: E,
 }
 
 impl Index {
@@ -253,6 +264,19 @@ impl Index {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
     ) -> anyhow::Result<Self> {
+        Self::with_state(schema, tokenizer_name, tokenizer, key, worker, ())
+    }
+}
+
+impl<E> Index<E> {
+    pub(crate) fn with_state(
+        schema: Schema,
+        tokenizer_name: &str,
+        tokenizer: TextAnalyzer,
+        key: &IndexKey,
+        worker: async_channel::Sender<Worker>,
+        state: E,
+    ) -> anyhow::Result<Self> {
         Self::with_directory(
             memory_directory::MemoryDirectory::default(),
             schema,
@@ -260,6 +284,7 @@ impl Index {
             tokenizer,
             key,
             worker,
+            state,
         )
     }
 
@@ -270,6 +295,7 @@ impl Index {
         tokenizer: TextAnalyzer,
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
+        state: E,
     ) -> anyhow::Result<Self> {
         let index =
             tantivy::Index::create(directory, schema.clone(), tantivy::IndexSettings::default())
@@ -280,10 +306,18 @@ impl Index {
         Ok(Self {
             index,
             writer,
-            needs_commit: AtomicBool::new(false),
             reader,
             schema,
+            state,
         })
+    }
+
+    /// Whether the writer holds uncommitted documents, or None while someone holds the writer.
+    /// Never waits for the writer: the actors ask on their ticks, and a writer held for seconds --
+    /// a pattern index moving rows between segments -- would stop an actor answering anything.
+    pub(crate) fn has_uncommitted_docs(&self) -> Option<bool> {
+        let writer = self.writer.try_read().ok()?;
+        Some(writer.has_uncommitted_docs())
     }
 }
 
@@ -304,7 +338,7 @@ fn create_doc(schema: &Schema, primary_id: PrimaryId, document: &str) -> Tantivy
     doc
 }
 
-fn commit(index: &Index, key: &IndexKey) {
+fn commit<E>(index: &Index<E>, key: &IndexKey) {
     let result = index.writer.write().unwrap().commit();
     match result {
         Ok((commit_opstamp, guards)) => index
@@ -312,19 +346,16 @@ fn commit(index: &Index, key: &IndexKey) {
             .drop_guards_when_searchable(commit_opstamp, guards),
         Err(err) => {
             error!("tantivy: failed to commit for {key}: {err}");
-            index.needs_commit.store(true, Ordering::Relaxed);
         }
     }
 }
 
 fn add_document(
     writer: &mut Writer,
-    schema: &Schema,
     primary_id: PrimaryId,
-    document: String,
+    doc: TantivyDocument,
     in_progress: AsyncInProgress,
 ) {
-    let doc = create_doc(schema, primary_id, &document);
     if let Err(err) = writer.add_document(doc, in_progress) {
         error!("tantivy: failed to add document {primary_id:?}: {err}");
     }
@@ -345,10 +376,13 @@ fn remove_document(
     writer.rm_document(term, in_progress);
 }
 
-enum Mutation {
+/// Builds the document of a row, on the worker, with the index the document goes to.
+type MakeDoc<E> = Box<dyn FnOnce(&Index<E>) -> TantivyDocument + Send>;
+
+enum Mutation<E> {
     Add {
         primary_id: PrimaryId,
-        document: String,
+        make_doc: MakeDoc<E>,
         in_progress: AsyncInProgress,
     },
     Remove {
@@ -357,22 +391,24 @@ enum Mutation {
     },
 }
 
-fn apply(index: &Index, key: &IndexKey, mutations: Vec<Mutation>, commit_threshold: usize) {
+fn apply<E>(
+    index: &Index<E>,
+    key: &IndexKey,
+    mutations: Vec<Mutation<E>>,
+    commit_threshold: usize,
+) {
     let pending = {
         let mut writer = index.writer.write().unwrap();
         for mutation in mutations {
             match mutation {
                 Mutation::Add {
                     primary_id,
-                    document,
+                    make_doc,
                     in_progress,
-                } => add_document(
-                    &mut writer,
-                    &index.schema,
-                    primary_id,
-                    document,
-                    in_progress,
-                ),
+                } => {
+                    let doc = make_doc(index);
+                    add_document(&mut writer, primary_id, doc, in_progress)
+                }
                 Mutation::Remove {
                     primary_id,
                     in_progress,
@@ -382,22 +418,19 @@ fn apply(index: &Index, key: &IndexKey, mutations: Vec<Mutation>, commit_thresho
         writer.uncommitted_docs()
     };
     if pending >= commit_threshold {
-        index.needs_commit.store(false, Ordering::Relaxed);
         commit(index, key);
-    } else {
-        index.needs_commit.store(true, Ordering::Relaxed);
     }
 }
 
 /// Spawns the task that applies the changes of the index. The changes waiting in the queue
 /// are taken together and applied in order as one job on the worker, under one write lock,
 /// so the handoff to the worker is paid once per batch instead of once per change.
-fn spawn_mutations(
-    index: Arc<Index>,
+fn spawn_mutations<E: Send + Sync + 'static>(
+    index: Arc<Index<E>>,
     key: IndexKey,
     worker: async_channel::Sender<Worker>,
     commit_threshold: usize,
-) -> mpsc::Sender<Mutation> {
+) -> mpsc::Sender<Mutation<E>> {
     let capacity = perf::channel_size().into();
     let (tx, mut rx) = mpsc::channel(capacity);
     tokio::spawn(async move {
@@ -419,28 +452,29 @@ fn spawn_mutations(
     tx
 }
 
-struct IndexHandle {
-    index: Arc<Index>,
-    mutations: mpsc::Sender<Mutation>,
+struct IndexHandle<E> {
+    index: Arc<Index<E>>,
+    mutations: mpsc::Sender<Mutation<E>>,
 }
 
 /// The tantivy indexes of one index key, one per index id.
-pub(crate) struct Indexes<T, F> {
+pub(crate) struct Indexes<T, F, E = ()> {
     key: IndexKey,
     table: Arc<RwLock<T>>,
     worker: async_channel::Sender<Worker>,
     commit_interval: tokio::time::Interval,
     commit_threshold: usize,
-    indexes: BTreeMap<IndexId, IndexHandle>,
+    indexes: BTreeMap<IndexId, IndexHandle<E>>,
     allocate_rx: watch::Receiver<Allocate>,
     allocate_prev: Allocate,
     new_index: F,
 }
 
-impl<T, F> Indexes<T, F>
+impl<T, F, E> Indexes<T, F, E>
 where
     T: TableSearch,
-    F: Fn(&IndexKey, async_channel::Sender<Worker>) -> anyhow::Result<Index>,
+    F: Fn(&IndexKey, async_channel::Sender<Worker>) -> anyhow::Result<Index<E>>,
+    E: Send + Sync + 'static,
 {
     pub(crate) async fn new(
         key: IndexKey,
@@ -473,6 +507,20 @@ where
         document: String,
         in_progress: AsyncInProgress,
     ) {
+        self.add_document_with(primary_id, in_progress, move |index| {
+            create_doc(&index.schema, primary_id, &document)
+        })
+        .await;
+    }
+
+    /// Adds the document `make_doc` builds, for an index whose documents carry more than the
+    /// text. It runs on the worker, with the index the document goes to.
+    pub(crate) async fn add_document_with(
+        &mut self,
+        primary_id: PrimaryId,
+        in_progress: AsyncInProgress,
+        make_doc: impl FnOnce(&Index<E>) -> TantivyDocument + Send + 'static,
+    ) {
         if !self.can_allocate_memory() {
             return;
         }
@@ -482,7 +530,7 @@ where
         _ = mutations
             .send(Mutation::Add {
                 primary_id,
-                document,
+                make_doc: Box::new(make_doc),
                 in_progress,
             })
             .await;
@@ -504,7 +552,7 @@ where
             .await;
     }
 
-    pub(crate) fn get(&self, index_key: &IndexKey) -> Option<Arc<Index>> {
+    pub(crate) fn get(&self, index_key: &IndexKey) -> Option<Arc<Index<E>>> {
         let index_id = self.table.read().unwrap().index_id(index_key)?;
         self.indexes
             .get(&index_id)
@@ -522,10 +570,14 @@ where
     }
 
     /// Commits every index with uncommitted documents and requests a reload of every other index
-    /// whose committed documents are not searchable yet.
+    /// whose committed documents are not searchable yet. An index whose writer is held right now
+    /// is left for the next tick rather than waited for.
     pub(crate) async fn commit_or_reload(&self) {
         for IndexHandle { index, .. } in self.indexes.values() {
-            if index.needs_commit.swap(false, Ordering::Relaxed) {
+            let Some(uncommitted) = index.has_uncommitted_docs() else {
+                continue;
+            };
+            if uncommitted {
                 let index = Arc::clone(index);
                 let key = self.key.clone();
                 self.worker
@@ -537,7 +589,7 @@ where
         }
     }
 
-    fn get_or_create_queue(&mut self) -> Option<&mpsc::Sender<Mutation>> {
+    fn get_or_create_queue(&mut self) -> Option<&mpsc::Sender<Mutation<E>>> {
         let index_id = self.table.read().unwrap().index_id(&self.key)?;
         let handle = match self.indexes.entry(index_id) {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),
