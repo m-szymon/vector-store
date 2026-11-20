@@ -302,10 +302,9 @@ impl Reader {
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(PartialEq)]
 enum WriteSessionState {
     // No session is running.
-    #[default]
     Idle,
     // A session is running.
     Running,
@@ -313,16 +312,20 @@ enum WriteSessionState {
     Requested,
 }
 
-#[derive(Default)]
-struct WriteSession {
+struct WriteSession<E> {
     // Changes waiting for the next flush.
-    mutations: Vec<Mutation>,
+    mutations: Vec<Mutation<E>>,
     state: WriteSessionState,
 }
 
-pub(crate) struct Index {
+/// A tantivy index with its reader, the changes waiting for its writer, and `state`: whatever
+/// a kind of index keeps alongside, such as caches of per-segment data. The full-text index
+/// keeps nothing.
+///
+/// The index has a writer only while a write session runs (`write_session`).
+pub(crate) struct Index<E = ()> {
     pub(crate) index: tantivy::Index,
-    session: Mutex<WriteSession>,
+    session: Mutex<WriteSession<E>>,
     // Wakes the write session when a flush is requested or the index metadata changes.
     wake: Arc<Notify>,
     _meta_watch: WatchHandle,
@@ -330,6 +333,7 @@ pub(crate) struct Index {
     handle: watch::Sender<()>,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
+    pub(crate) state: E,
 }
 
 impl Index {
@@ -340,6 +344,19 @@ impl Index {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
     ) -> anyhow::Result<Self> {
+        Self::with_state(schema, tokenizer_name, tokenizer, key, worker, ())
+    }
+}
+
+impl<E> Index<E> {
+    pub(crate) fn with_state(
+        schema: Schema,
+        tokenizer_name: &str,
+        tokenizer: TextAnalyzer,
+        key: &IndexKey,
+        worker: async_channel::Sender<Worker>,
+        state: E,
+    ) -> anyhow::Result<Self> {
         Self::with_directory(
             memory_directory::MemoryDirectory::default(),
             schema,
@@ -347,6 +364,7 @@ impl Index {
             tokenizer,
             key,
             worker,
+            state,
         )
     }
 
@@ -357,6 +375,7 @@ impl Index {
         tokenizer: TextAnalyzer,
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
+        state: E,
     ) -> anyhow::Result<Self> {
         let index =
             tantivy::Index::create(directory, schema.clone(), tantivy::IndexSettings::default())
@@ -373,15 +392,21 @@ impl Index {
             .map_err(|e| anyhow!("tantivy: failed to watch index metas: {e}"))?;
         Ok(Self {
             index,
-            session: Mutex::new(WriteSession::default()),
+            session: Mutex::new(WriteSession {
+                mutations: Vec::new(),
+                state: WriteSessionState::Idle,
+            }),
             wake,
             _meta_watch: meta_watch,
             handle: watch::Sender::new(()),
             reader,
             schema,
+            state,
         })
     }
+}
 
+impl<E: Send + Sync + 'static> Index<E> {
     fn flush(
         self: &Arc<Self>,
         key: &IndexKey,
@@ -427,7 +452,7 @@ fn create_doc(schema: &Schema, primary_id: PrimaryId, document: &str) -> Tantivy
     doc
 }
 
-fn commit(index: &Index, key: &IndexKey, writer: &mut Writer) {
+fn commit<E>(index: &Index<E>, key: &IndexKey, writer: &mut Writer) {
     match writer.commit() {
         Ok((commit_opstamp, guards)) => index
             .reader
@@ -438,12 +463,10 @@ fn commit(index: &Index, key: &IndexKey, writer: &mut Writer) {
 
 fn add_document(
     writer: &mut Writer,
-    schema: &Schema,
     primary_id: PrimaryId,
-    document: String,
+    doc: TantivyDocument,
     in_progress: AsyncInProgress,
 ) {
-    let doc = create_doc(schema, primary_id, &document);
     if let Err(err) = writer.add_document(doc, in_progress) {
         error!("tantivy: failed to add document {primary_id:?}: {err}");
     }
@@ -464,10 +487,13 @@ fn remove_document(
     writer.rm_document(term, in_progress);
 }
 
-enum Mutation {
+/// Builds the document of a row, on the worker, with the index the document goes to.
+type MakeDoc<E> = Box<dyn FnOnce(&Index<E>) -> TantivyDocument + Send>;
+
+enum Mutation<E> {
     Add {
         primary_id: PrimaryId,
-        document: String,
+        make_doc: MakeDoc<E>,
         in_progress: AsyncInProgress,
     },
     Remove {
@@ -476,14 +502,14 @@ enum Mutation {
     },
 }
 
-fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Mutation>) {
+fn apply<E>(index: &Index<E>, key: &IndexKey, writer: &mut Writer, mutations: Vec<Mutation<E>>) {
     for mutation in mutations {
         match mutation {
             Mutation::Add {
                 primary_id,
-                document,
+                make_doc,
                 in_progress,
-            } => add_document(writer, &index.schema, primary_id, document, in_progress),
+            } => add_document(writer, primary_id, make_doc(index), in_progress),
             Mutation::Remove {
                 primary_id,
                 in_progress,
@@ -499,13 +525,13 @@ fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Muta
 /// sessions wait for a thread, the turn ends after a commit instead, once the merges
 /// of the writer are done, so that the sessions take turns. Only the flushes run
 /// on the worker; the session itself waits without blocking a worker thread.
-async fn write_session(
-    index: Arc<Index>,
+async fn write_session<E: Send + Sync + 'static>(
+    index: Arc<Index<E>>,
     key: IndexKey,
     worker: async_channel::Sender<Worker>,
     commit_threshold: usize,
 ) {
-    let ready = |index: &Index| {
+    let ready = |index: &Index<E>| {
         let session = index.session.lock().unwrap();
         session.state == WriteSessionState::Requested || session.mutations.len() >= commit_threshold
     };
@@ -607,12 +633,12 @@ async fn write_session(
 /// Spawns the task that takes the changes of the index. The changes waiting in the queue
 /// are buffered together; once the buffer reaches the threshold, the write session of the index
 /// is asked to flush it.
-fn spawn_mutations(
-    index: Arc<Index>,
+fn spawn_mutations<E: Send + Sync + 'static>(
+    index: Arc<Index<E>>,
     key: IndexKey,
     worker: async_channel::Sender<Worker>,
     commit_threshold: usize,
-) -> mpsc::Sender<Mutation> {
+) -> mpsc::Sender<Mutation<E>> {
     let capacity = perf::channel_size().into();
     let (tx, mut rx) = mpsc::channel(capacity);
     tokio::spawn(async move {
@@ -631,29 +657,30 @@ fn spawn_mutations(
     tx
 }
 
-struct IndexHandle {
-    index: Arc<Index>,
-    mutations: mpsc::Sender<Mutation>,
+struct IndexHandle<E> {
+    index: Arc<Index<E>>,
+    mutations: mpsc::Sender<Mutation<E>>,
     _open: watch::Receiver<()>,
 }
 
 /// The tantivy indexes of one index key, one per index id.
-pub(crate) struct Indexes<T, F> {
+pub(crate) struct Indexes<T, F, E = ()> {
     key: IndexKey,
     table: Arc<RwLock<T>>,
     worker: async_channel::Sender<Worker>,
     commit_interval: tokio::time::Interval,
     commit_threshold: usize,
-    indexes: BTreeMap<IndexId, IndexHandle>,
+    indexes: BTreeMap<IndexId, IndexHandle<E>>,
     allocate_rx: watch::Receiver<Allocate>,
     allocate_prev: Allocate,
     new_index: F,
 }
 
-impl<T, F> Indexes<T, F>
+impl<T, F, E> Indexes<T, F, E>
 where
     T: TableSearch,
-    F: Fn(&IndexKey, async_channel::Sender<Worker>) -> anyhow::Result<Index>,
+    F: Fn(&IndexKey, async_channel::Sender<Worker>) -> anyhow::Result<Index<E>>,
+    E: Send + Sync + 'static,
 {
     pub(crate) async fn new(
         key: IndexKey,
@@ -684,7 +711,21 @@ where
         &mut self,
         primary_id: PrimaryId,
         document: String,
+        in_progress: AsyncInProgress,
+    ) {
+        self.add_document_with(primary_id, in_progress, move |index| {
+            create_doc(&index.schema, primary_id, &document)
+        })
+        .await;
+    }
+
+    /// Adds the document `make_doc` builds, for an index whose documents carry more than the
+    /// text. It runs on the worker, with the index the document goes to.
+    pub(crate) async fn add_document_with(
+        &mut self,
+        primary_id: PrimaryId,
         mut in_progress: AsyncInProgress,
+        make_doc: impl FnOnce(&Index<E>) -> TantivyDocument + Send + 'static,
     ) {
         if !self.can_allocate_memory() {
             return;
@@ -696,7 +737,7 @@ where
         _ = mutations
             .send(Mutation::Add {
                 primary_id,
-                document,
+                make_doc: Box::new(make_doc),
                 in_progress,
             })
             .await;
@@ -718,7 +759,7 @@ where
             .await;
     }
 
-    pub(crate) fn get(&self, index_key: &IndexKey) -> Option<Arc<Index>> {
+    pub(crate) fn get(&self, index_key: &IndexKey) -> Option<Arc<Index<E>>> {
         let index_id = self.table.read().unwrap().index_id(index_key)?;
         self.indexes
             .get(&index_id)
@@ -746,7 +787,7 @@ where
         }
     }
 
-    fn get_or_create_queue(&mut self) -> Option<&mpsc::Sender<Mutation>> {
+    fn get_or_create_queue(&mut self) -> Option<&mpsc::Sender<Mutation<E>>> {
         let index_id = self.table.read().unwrap().index_id(&self.key)?;
         let handle = match self.indexes.entry(index_id) {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),

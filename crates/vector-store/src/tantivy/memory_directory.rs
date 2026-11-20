@@ -243,6 +243,7 @@ mod tests {
             TextAnalyzer::from(SimpleTokenizer::default()),
             &make_index_key(),
             crate::worker::new(),
+            (),
         )
         .unwrap();
         let held = index.index.directory().acquire_lock(&META_LOCK).unwrap();
