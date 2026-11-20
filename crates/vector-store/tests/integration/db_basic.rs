@@ -712,6 +712,14 @@ fn options_from_metadata(metadata: &IndexMetadata) -> BTreeMap<String, String> {
                 "case_sensitive".to_string(),
                 pattern.case_sensitive.to_string(),
             );
+            options.insert(
+                "min_gram".to_string(),
+                pattern.min_gram.as_ref().to_string(),
+            );
+            options.insert(
+                "max_gram".to_string(),
+                pattern.max_gram.as_ref().to_string(),
+            );
         }
     }
     options
