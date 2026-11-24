@@ -556,6 +556,17 @@ enum Mutation<E> {
     },
 }
 
+impl<E> Mutation<E> {
+    /// Whether this is a row of a full scan, building an index nobody searches yet.
+    fn is_fullscan(&self) -> bool {
+        match self {
+            Mutation::Add { in_progress, .. } | Mutation::Remove { in_progress, .. } => {
+                in_progress.is_fullscan()
+            }
+        }
+    }
+}
+
 fn apply<E>(
     index: &Index<E>,
     key: &IndexKey,
@@ -591,6 +602,12 @@ fn apply<E>(
 /// Spawns the task that applies the changes of the index. The changes waiting in the queue
 /// are taken together and applied in order as one job on the worker, under one write lock,
 /// so the handoff to the worker is paid once per batch instead of once per change.
+///
+/// A batch is cut into runs of one kind, a job each: the rows of a full scan build an index
+/// nobody searches yet, and their job waits for the searches and the live writes of the other
+/// indexes (`WorkerExt::spawn_write_blocking`); the changes read from CDC are live writes.
+/// One job of an index runs at a time, so its changes are applied in the order they came, and
+/// a live write waits behind the full scan's rows queued before it.
 fn spawn_mutations<E: Send + Sync + 'static>(
     index: Arc<Index<E>>,
     key: IndexKey,
@@ -598,21 +615,30 @@ fn spawn_mutations<E: Send + Sync + 'static>(
     commit_threshold: usize,
 ) -> mpsc::Sender<Mutation<E>> {
     let capacity = perf::channel_size().into();
-    let (tx, mut rx) = mpsc::channel(capacity);
+    let (tx, mut rx) = mpsc::channel::<Mutation<E>>(capacity);
     tokio::spawn(async move {
         let mut mutations = Vec::with_capacity(capacity);
         while rx.recv_many(&mut mutations, capacity).await > 0 {
-            let batch = std::mem::replace(&mut mutations, Vec::with_capacity(capacity));
-            let (done_tx, done_rx) = oneshot::channel();
-            let index = Arc::clone(&index);
-            let key = key.clone();
-            worker
-                .spawn_indexing_blocking(move || {
-                    apply(&index, &key, batch, commit_threshold);
-                    _ = done_tx.send(());
-                })
-                .await;
-            _ = done_rx.await;
+            let mut batch = std::mem::replace(&mut mutations, Vec::with_capacity(capacity))
+                .into_iter()
+                .peekable();
+            while let Some(first) = batch.next() {
+                let background = first.is_fullscan();
+                let mut run = vec![first];
+                while let Some(next) = batch.next_if(|next| next.is_fullscan() == background) {
+                    run.push(next);
+                }
+                let (done_tx, done_rx) = oneshot::channel();
+                let index = Arc::clone(&index);
+                let key = key.clone();
+                worker
+                    .spawn_write_blocking(background, move || {
+                        apply(&index, &key, run, commit_threshold);
+                        _ = done_tx.send(());
+                    })
+                    .await;
+                _ = done_rx.await;
+            }
         }
     });
     tx
