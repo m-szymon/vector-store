@@ -860,9 +860,13 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                 (mutations, tick)
             };
             if !mutations.is_empty() || (tick && writer.has_uncommitted_docs()) {
+                // The rows of a full scan build an index nobody searches yet, and their
+                // flush waits for the searches and the live writes of the other indexes.
+                let background =
+                    !mutations.is_empty() && mutations.iter().all(Mutation::is_fullscan);
                 let (done_tx, done_rx) = oneshot::channel();
                 worker
-                    .spawn_indexing_blocking({
+                    .spawn_write_blocking(background, {
                         let index = Arc::clone(&index);
                         move || {
                             index.apply(&mut writer, mutations, commit_threshold);
@@ -1008,12 +1012,23 @@ enum Mutation<E> {
     },
 }
 
+impl<E> Mutation<E> {
+    /// Whether this is a row of a full scan, building an index nobody searches yet.
+    fn is_fullscan(&self) -> bool {
+        match self {
+            Mutation::Add { in_progress, .. } | Mutation::Remove { in_progress, .. } => {
+                in_progress.is_fullscan()
+            }
+        }
+    }
+}
+
 /// Spawns the task that takes the changes of the index. The changes waiting in the queue
 /// are buffered together; once the buffer reaches the threshold, the write session of the index
 /// is asked to flush it.
 fn spawn_mutations<E: Send + Sync + 'static>(index: Arc<Index<E>>) -> mpsc::Sender<Mutation<E>> {
     let capacity = perf::channel_size().into();
-    let (tx, mut rx) = mpsc::channel(capacity);
+    let (tx, mut rx) = mpsc::channel::<Mutation<E>>(capacity);
     tokio::spawn(async move {
         let commit_threshold = index.commit_threshold.load(Ordering::Relaxed);
         let mut mutations = Vec::with_capacity(capacity);
