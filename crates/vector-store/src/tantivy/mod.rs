@@ -470,6 +470,13 @@ impl Reader {
     }
 }
 
+/// The most changes that wait in an index's buffer for its write session. With more, the
+/// task that takes the changes waits for the session, which slows the reader that sends
+/// them. Without it the changes of a load were all taken long before they were written, and
+/// what an index tells from the changes it takes -- that a load still goes on, so nothing is
+/// to be repaired yet -- ran ahead of what was in the index.
+const CHANGES_WAITING_MAX: usize = 65_536;
+
 /// The writer of an index, lent by its write session: see `Index::lock_writer`. It goes back
 /// to the session as this is dropped.
 pub(crate) struct WriterGuard {
@@ -534,6 +541,8 @@ pub(crate) struct Index<E = ()> {
     session: Mutex<WriteSession<E>>,
     // Wakes the write session when a flush is requested or the index metadata changes.
     wake: Arc<Notify>,
+    // Tells the task that takes the changes that the session has emptied the buffer.
+    drained: Notify,
     _meta_watch: WatchHandle,
     // Closed once the handle of the index is dropped.
     handle: watch::Sender<()>,
@@ -622,6 +631,7 @@ impl<E> Index<E> {
                 state: WriteSessionState::Idle,
             }),
             wake,
+            drained: Notify::new(),
             _meta_watch: meta_watch,
             handle: watch::Sender::new(()),
             opened: AtomicBool::new(false),
@@ -859,6 +869,7 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                 session.busy = !mutations.is_empty() || tick;
                 (mutations, tick)
             };
+            index.drained.notify_one();
             if !mutations.is_empty() || (tick && writer.has_uncommitted_docs()) {
                 // The rows of a full scan build an index nobody searches yet, and their
                 // flush waits for the searches and the live writes of the other indexes.
@@ -1040,6 +1051,12 @@ fn spawn_mutations<E: Send + Sync + 'static>(index: Arc<Index<E>>) -> mpsc::Send
             };
             if pending >= commit_threshold {
                 index.flush(false);
+            }
+            while index.session.lock().unwrap().mutations.len() > CHANGES_WAITING_MAX {
+                tokio::select! {
+                    _ = index.drained.notified() => {}
+                    _ = index.closed() => break,
+                }
             }
         }
     });
