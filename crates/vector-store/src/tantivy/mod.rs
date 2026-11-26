@@ -168,6 +168,12 @@ impl Writer {
         }
         let merge_threads = if threads.num_permits() >= 4 { 2 } else { 1 };
         let indexing = threads.num_permits();
+        // A benchmark test's switch: another number of threads.
+        #[cfg(test)]
+        let indexing = match WRITER_THREADS.load(Ordering::Relaxed) {
+            0 => indexing,
+            threads => threads as usize,
+        };
         let options = IndexWriterOptions::builder()
             .num_worker_threads(indexing)
             .num_merge_threads(merge_threads)
@@ -1006,6 +1012,11 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
 #[cfg(test)]
 pub(crate) static TICK_COMMIT_INDEXING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// A benchmark test's switch: the threads a writer indexes with, when not zero.
+#[cfg(test)]
+pub(crate) static WRITER_THREADS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn build_schema(text_options: TextOptions) -> Schema {
     let mut schema_builder = Schema::builder();
