@@ -717,8 +717,8 @@ struct ReaderInner {
     // Held across a reload, so that the reload task and a caller reloading on its own
     // (`Index::commit_and_reload`) never store an older searcher or opstamp after a newer one.
     reloading: Mutex<()>,
-    /// Whether the last write of the index was a row of a full scan: the tick's commit is
-    /// then the build's too, and waits as its rows do.
+    /// Whether the last write of the index was a row of a full scan: its reloads are then the
+    /// build's too, and wait as its rows and commits do.
     building: std::sync::atomic::AtomicBool,
     worker: async_channel::Sender<Worker>,
 }
@@ -752,11 +752,19 @@ impl ReaderInner {
     }
 
     /// Runs the reload on the worker and returns once it has finished.
+    ///
+    /// The reload of an index being built is background work, as the build's rows and commits
+    /// are: nobody searches that index, and as indexing it went before the searches of every
+    /// other one, ten times a second for each index being built.
     async fn reload_on_worker(self: &Arc<Self>) {
         let (done_tx, done_rx) = oneshot::channel();
         let inner = Arc::clone(self);
+        let building = self.building.load(Ordering::Relaxed);
+        // BUILD_RELOAD=indexing, a benchmark test's switch: as before.
+        #[cfg(test)]
+        let building = building && !RELOAD_INDEXING.load(Ordering::Relaxed);
         self.worker
-            .spawn_indexing_blocking(move || {
+            .spawn_write_blocking(building, move || {
                 _ = inner.reload();
                 _ = done_tx.send(());
             })
@@ -1414,6 +1422,11 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
 /// A benchmark test's switch: the tick's commit of an index being built as indexing.
 #[cfg(test)]
 pub(crate) static TICK_COMMIT_INDEXING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A benchmark test's switch: the reloads of an index being built as indexing.
+#[cfg(test)]
+pub(crate) static RELOAD_INDEXING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// A benchmark test's switch: the threads a writer indexes with, when not zero.
