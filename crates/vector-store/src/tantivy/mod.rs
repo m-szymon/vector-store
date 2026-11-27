@@ -594,6 +594,9 @@ struct ReaderInner {
     // Held across a reload, so that the reload task and a caller reloading on its own
     // (`Index::commit_and_reload`) never store an older searcher or opstamp after a newer one.
     reloading: Mutex<()>,
+    /// Whether the last write of the index was a row of a full scan: its reloads are then the
+    /// build's too, and wait as its rows and commits do.
+    building: std::sync::atomic::AtomicBool,
     worker: async_channel::Sender<Worker>,
 }
 
@@ -626,11 +629,19 @@ impl ReaderInner {
     }
 
     /// Runs the reload on the worker and returns once it has finished.
+    ///
+    /// The reload of an index being built is background work, as the build's rows and commits
+    /// are: nobody searches that index, and as indexing it went before the searches of every
+    /// other one, ten times a second for each index being built.
     async fn reload_on_worker(self: &Arc<Self>) {
         let (done_tx, done_rx) = oneshot::channel();
         let inner = Arc::clone(self);
+        let building = self.building.load(Ordering::Relaxed);
+        // BUILD_RELOAD=indexing, a benchmark test's switch: as before.
+        #[cfg(test)]
+        let building = building && !RELOAD_INDEXING.load(Ordering::Relaxed);
         self.worker
-            .spawn_indexing_blocking(move || {
+            .spawn_write_blocking(building, move || {
                 _ = inner.reload();
                 _ = done_tx.send(());
             })
@@ -656,6 +667,7 @@ impl Reader {
             key: key.clone(),
             reload_state: Mutex::new(ReloadState::default()),
             reloading: Mutex::new(()),
+            building: std::sync::atomic::AtomicBool::new(false),
             worker,
         });
         let (reload_tx, mut reload_rx) = watch::channel(());
@@ -687,6 +699,11 @@ impl Reader {
 
     pub(crate) fn searcher(&self) -> Searcher {
         self.inner.reader.searcher()
+    }
+
+    /// Says whether the index's last write was a row of a full scan: see `ReaderInner::building`.
+    fn set_building(&self, building: bool) {
+        self.inner.building.store(building, Ordering::Relaxed);
     }
 
     fn request_reload(&self) {
@@ -1001,6 +1018,11 @@ impl<E> Index<E> {
 pub(crate) static TICK_COMMIT_INDEXING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// A benchmark test's switch: the reloads of an index being built as indexing.
+#[cfg(test)]
+pub(crate) static RELOAD_INDEXING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// A benchmark test's switch: the threads a writer indexes with, when not zero.
 #[cfg(test)]
 pub(crate) static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
@@ -1136,6 +1158,15 @@ struct IndexHandle<E> {
     mutations: mpsc::Sender<Mutation<E>>,
 }
 
+impl<E> Clone for IndexHandle<E> {
+    fn clone(&self) -> Self {
+        Self {
+            index: Arc::clone(&self.index),
+            mutations: self.mutations.clone(),
+        }
+    }
+}
+
 /// The tantivy indexes of one index key, one per index id.
 pub(crate) struct Indexes<T, F, E = ()> {
     key: IndexKey,
@@ -1210,10 +1241,12 @@ where
         if !self.can_allocate_memory() {
             return;
         }
-        self.building = in_progress.is_fullscan();
-        let Some(mutations) = self.get_or_create_queue() else {
+        let Some(IndexHandle { index, mutations }) = self.get_or_create() else {
             return;
         };
+        let background = in_progress.is_fullscan();
+        self.building = background;
+        index.reader.set_building(background);
         _ = mutations
             .send(Mutation::Add {
                 primary_id,
@@ -1230,10 +1263,12 @@ where
         primary_id: PrimaryId,
         in_progress: AsyncInProgress,
     ) {
-        self.building = in_progress.is_fullscan();
-        let Some(mutations) = self.get_or_create_queue() else {
+        let Some(IndexHandle { index, mutations }) = self.get_or_create() else {
             return;
         };
+        let background = in_progress.is_fullscan();
+        self.building = background;
+        index.reader.set_building(background);
         _ = mutations
             .send(Mutation::Remove {
                 primary_id,
@@ -1288,7 +1323,7 @@ where
         }
     }
 
-    fn get_or_create_queue(&mut self) -> Option<&mpsc::Sender<Mutation<E>>> {
+    fn get_or_create(&mut self) -> Option<IndexHandle<E>> {
         let index_id = self.table.read().unwrap().index_id(&self.key)?;
         let handle = match self.indexes.entry(index_id) {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1310,7 +1345,7 @@ where
                 }
             }
         };
-        Some(&handle.mutations)
+        Some(handle.clone())
     }
 
     fn can_allocate_memory(&mut self) -> bool {
