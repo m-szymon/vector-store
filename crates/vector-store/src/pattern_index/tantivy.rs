@@ -762,6 +762,12 @@ const WHOLE_READ_PAGES: usize = 4;
 /// which costs about what eight matches read in a pass do.
 const WHOLE_READ_PER_RUN: usize = 8;
 
+/// The sweep after a pass that met nothing counts the candidates where the walk reads this
+/// many runs together or more, and gives the count up no sooner than this many candidates in:
+/// see `RegionWalk::walk_runs`.
+const COUNT_SWEEP_RUNS: usize = 8;
+const COUNT_SWEEP_MET: u64 = 16;
+
 /// A stretch of a segment's doc ids in the order of the layout key, for the walk to read from
 /// the end a page needs and no further than the page needs. Of two kinds:
 ///
@@ -2525,6 +2531,8 @@ const OFF_SORTED_COMMITS: u32 = 1024;
 const OFF_FRESH_BETWEEN: u32 = 2048;
 /// No whole read of what is left once the passes have met few candidates.
 const OFF_WHOLE_AFTER: u32 = 16384;
+/// The sweep after a pass that met nothing does not count the candidates.
+const OFF_COUNT_SWEEP: u32 = 32768;
 /// The repair's holds of the writer without a place in the worker pool.
 const OFF_POOL_PLACE: u32 = 8192;
 /// Ticks with a repair pending, and of those with changes lagging. For a benchmark test.
@@ -2562,6 +2570,10 @@ fn walk_off(mechanism: u32) -> bool {
         false
     }
 }
+
+/// Segments an ordered walk read to the end while counting their candidates, for a test.
+#[cfg(test)]
+static SEGMENTS_COUNTED_WHOLE: AtomicU64 = AtomicU64::new(0);
 
 /// Segments an ordered walk read whole for want of sorted runs, for a benchmark test to report.
 #[cfg(test)]
@@ -3130,6 +3142,20 @@ impl RegionWalk<'_> {
                 self.scorer = None;
                 let mut left: Vec<u32> = unread.drain().map(|(_, index)| index).collect();
                 left.sort_unstable();
+                // Where the runs lie among one another -- rows in no order -- the pass that met
+                // nothing does not tell a keyword in few rows from one whose rows are at the
+                // far end of every run, and the first then cost pass after pass over every run
+                // (1.45 ms a page where the segment read whole costs 0.55). So this pass
+                // counts: it reads every candidate of a run, not the first alone, for as long
+                // as the candidates met, at the rate they come, are no more than would have
+                // been read whole from the start. If that holds to the last run, the segment
+                // is read: the candidates are offered, and no run is left. If not, the count
+                // stops, 16 candidates in at the least, and the runs left are told apart as
+                // before.
+                let mut counting = !walk_off(OFF_COUNT_SWEEP) && among >= COUNT_SWEEP_RUNS;
+                let mut counted: Vec<u32> = Vec::new();
+                let mut rows_swept = 0u64;
+                let max_doc = u64::from(self.segment.max_doc());
                 if let Some(mut scorer) = self.like.candidates(self.segment)? {
                     for index in left {
                         let run = &runs[index as usize];
@@ -3139,7 +3165,7 @@ impl RegionWalk<'_> {
                         } else {
                             run.docs(0, at)
                         };
-                        let doc_id = if scorer.doc() < from {
+                        let mut doc_id = if scorer.doc() < from {
                             scorer.seek(from)
                         } else {
                             scorer.doc()
@@ -3147,6 +3173,30 @@ impl RegionWalk<'_> {
                         if doc_id < to {
                             unread.push((best(run, at), index));
                         }
+                        if !counting {
+                            continue;
+                        }
+                        while doc_id < to && counted.len() <= whole_read {
+                            counted.push(doc_id);
+                            doc_id = scorer.advance();
+                        }
+                        rows_swept += u64::from(to - from);
+                        let met = counted.len() as u64;
+                        if met > whole_read as u64
+                            || (met >= COUNT_SWEEP_MET
+                                && met * max_doc > whole_read as u64 * rows_swept)
+                        {
+                            counting = false;
+                        }
+                    }
+                }
+                if counting {
+                    #[cfg(test)]
+                    SEGMENTS_COUNTED_WHOLE.fetch_add(1, Relaxed);
+                    unread.clear();
+                    tally.postings_scanned += counted.len() as u64;
+                    for doc_id in counted {
+                        self.offer(page, tally, candidates, doc_id);
                     }
                 }
             }
@@ -6908,6 +6958,53 @@ mod tests {
         }
     }
 
+    /// Where a segment's runs lie among one another and the first pass meets no candidate of a
+    /// keyword in few rows, the sweep that follows reads the segment to its end, counting, and
+    /// the pages hold the rows a full read would give.
+    #[rstest]
+    #[timeout(Duration::from_secs(120))]
+    #[tokio::test]
+    async fn a_keyword_in_few_rows_of_runs_in_no_order_is_read_by_the_sweep_that_counts() {
+        let rows = 49_152u64;
+        let options = IndexOptionsPattern {
+            rewrite_wide_segments: RewriteWideSegments::from(false),
+            ..capped_options(60_000)
+        };
+        // Commits of 4096 rows from all over the order: two sorted runs each, and after the
+        // merges a segment of most of them.
+        let sender = make_sender_with_threshold(options, 4096);
+        // `用户42号` is in the rows whose id is 42 over a multiple of 9973, and its rarest
+        // gram in a row of a hundred.
+        add_batch(&sender, shuffled(rows), |id| {
+            format!("用户{}号玩家{}", id % 9973, id)
+        })
+        .await;
+        // (And one more segment, where the first commit's was alone when first seen and taken
+        // as ordered.)
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let stats = sender.stats(make_index_key()).await.unwrap();
+            if stats.merges.running == 0 && stats.tantivy.segment_count <= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "not merged: {:?}", stats.merges);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let expected: Vec<i64> = (1..=rows as i64).filter(|id| id % 9973 == 42).collect();
+        assert_eq!(expected.len(), 5);
+        let counted = SEGMENTS_COUNTED_WHOLE.load(Relaxed);
+        for page in [2, 5] {
+            let (ascending, _) = all_pages(&sender, "用户42号", page, SortOrder::Asc).await;
+            assert_eq!(ascending, expected, "ascending by {page}");
+            let (descending, _) = all_pages(&sender, "用户42号", page, SortOrder::Desc).await;
+            assert!(
+                descending.iter().rev().eq(expected.iter()),
+                "descending by {page}"
+            );
+        }
+        assert!(SEGMENTS_COUNTED_WHOLE.load(Relaxed) > counted);
+    }
+
     static MATRIX_ROWS: AtomicU64 = AtomicU64::new(0);
     /// MATRIX_SPARSE: keywords in one row of 30, 100, 300 and 3000 as well, to find the number
     /// of matches at which reading a segment whole stops being the cheaper way.
@@ -7304,6 +7401,8 @@ mod tests {
                         let runs_side = match std::env::var("MATRIX_WHOLE").as_deref() {
                             Ok("spread") => OFF_SPREAD,
                             Ok("after") => OFF_WHOLE_AFTER,
+                            // MATRIX_WHOLE=count: the walk whose sweep does not count.
+                            Ok("count") => OFF_COUNT_SWEEP,
                             _ => OFF_WHOLE_READ,
                         };
                         WALK_OFF.store([runs_side, FORCE_WHOLE_READ, 0][side], Relaxed);
