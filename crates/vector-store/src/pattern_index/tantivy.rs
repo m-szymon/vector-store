@@ -759,6 +759,12 @@ const WHOLE_READ_PAGES: usize = 4;
 /// which costs about what eight matches read in a pass do.
 const WHOLE_READ_PER_RUN: usize = 8;
 
+/// The stored values a segment may check in a round before its verification is put off for
+/// the segments after it: this many pages' worth, and no fewer than this many. See
+/// `collect_matches_ordered`.
+const DEFER_PAGES: usize = 8;
+const DEFER_READS: usize = 64;
+
 /// The sweep after a pass that met nothing counts the candidates where the walk reads this
 /// many runs together or more, and gives the count up no sooner than this many candidates in:
 /// see `RegionWalk::walk_runs`.
@@ -2329,6 +2335,17 @@ impl SortWindow {
         })
     }
 
+    /// The window's part at an oriented layout key or under it, whatever the later slots.
+    fn at_or_under(&self, key: u128) -> Self {
+        let mut top = SortPrefix([u64::MAX; PREFIX_SLOTS]);
+        top.0[0] = (key >> 64) as u64;
+        top.0[1] = key as u64;
+        Self {
+            upper: Some(self.upper.map_or(top, |upper| upper.min(top))),
+            ..self.clone()
+        }
+    }
+
     /// A prefix from the columns, in walk orientation.
     fn orient(&self, prefix: SortPrefix) -> SortPrefix {
         if self.complement {
@@ -2552,6 +2569,8 @@ const OFF_SORTED_COMMITS: u32 = 1024;
 const OFF_FRESH_BETWEEN: u32 = 2048;
 /// No whole read of what is left once the passes have met few candidates.
 const OFF_WHOLE_AFTER: u32 = 16384;
+/// No segment's verification is put off for the segments after it.
+const OFF_DEFER: u32 = 65536;
 /// The sweep after a pass that met nothing does not count the candidates.
 const OFF_COUNT_SWEEP: u32 = 32768;
 /// The repair's holds of the writer without a place in the worker pool.
@@ -2592,6 +2611,20 @@ fn walk_off(mechanism: u32) -> bool {
     }
 }
 
+/// MATRIX_WASTE, a benchmark test's probe: the layout keys of the candidates a search
+/// verified, and how many of all those verified lay under the last row of a full page -- what
+/// a walk that merged the segments by key would not have read.
+#[cfg(test)]
+static WASTE_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static VERIFIED_KEYS: Mutex<Vec<u128>> = Mutex::new(Vec::new());
+#[cfg(test)]
+static VERIFIED_UNDER_THE_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Rounds after the first that ordered walks made, for a test.
+#[cfg(test)]
+static WALK_ROUNDS: AtomicU64 = AtomicU64::new(0);
+
 /// Segments an ordered walk read to the end while counting their candidates, for a test.
 #[cfg(test)]
 static SEGMENTS_COUNTED_WHOLE: AtomicU64 = AtomicU64::new(0);
@@ -2624,6 +2657,11 @@ struct RegionWalk<'a> {
     /// The search's postings read when it came to this segment, and its stored values checked
     /// when this segment's postings were last read.
     before: (u64, u64),
+    /// The search's stored values checked at which this segment's verification is put off,
+    /// for a candidate at or under the key a later segment reaches: see
+    /// `collect_matches_ordered`. And whether it was.
+    defer: Option<(u64, u128)>,
+    deferred: bool,
 }
 
 impl RegionWalk<'_> {
@@ -2861,8 +2899,16 @@ impl RegionWalk<'_> {
                 highest.clear();
                 break;
             }
-            // The clock is read once in so many, not for every stored value.
             let frontier = prefix.layout_key().max(unread);
+            if let Some((reads, reach)) = self.defer
+                && tally.store_reads >= reads
+                && prefix.layout_key() <= reach
+            {
+                self.deferred = true;
+                stopped_at = Some(frontier);
+                break;
+            }
+            // The clock is read once in so many, not for every stored value.
             if verified.is_multiple_of(BUDGET_CHECK_EVERY)
                 && budget.stops_at(frontier, tally)
                 && self.verified_its_reading(tally)
@@ -2883,6 +2929,10 @@ impl RegionWalk<'_> {
                 );
             }
             tally.store_reads += 1;
+            #[cfg(test)]
+            if WASTE_PROBE.load(Relaxed) {
+                VERIFIED_KEYS.lock().unwrap().push(prefix.layout_key());
+            }
             let store = self.store.as_ref().unwrap();
             if self.like.value_matches(store, doc_id)? {
                 tally.heap_entrants += 1;
@@ -3353,117 +3403,185 @@ fn collect_matches_ordered(
     let mut spent = false;
     let mut cut: Option<u128> = None;
     let mut share = 1;
-    for (at, (segment_ord, segment, columns, upper_bound, _)) in segments.into_iter().enumerate() {
-        if let Some(weakest) = page.weakest()
-            && upper_bound < weakest.prefix.layout_key()
+    // The segments are read in rounds, where they overlap and the grams nominate far more rows
+    // than match. A segment is read whole before the next is opened, and one whose candidates
+    // are nearly all false is verified down to wherever its own matches fill the page, or to
+    // its end, while the page's rows are at the top of another: of the stored values read on
+    // an index of 16 overlapping segments, for a keyword with a match in a thousand
+    // candidates, a third to nine tenths were of candidates under the page's last row. So the
+    // first segment of a round to verify `allowance` candidates stops at one a later segment
+    // reaches -- by its upper bound; the ones after it come lower still -- and that
+    // candidate's key is the round's cut: the segments after it are read over the cut only,
+    // as after a budget's stop, and what the page then holds over the cut is final. The next
+    // round reads at the cut and under it, with four times the allowance. Segments that do
+    // not overlap never stop so, nor a keyword whose candidates mostly match.
+    let mut allowance = (DEFER_PAGES * limit).max(DEFER_READS) as u64;
+    let mut round = window.clone();
+    let mut first_round = true;
+    loop {
+        let mut deferred = false;
+        for (at, (segment_ord, segment, columns, upper_bound, lower_bound)) in
+            segments.iter().enumerate()
         {
-            // Nothing in this segment, nor in any later one, can enter the page. (A segment
-            // ending exactly at the weakest layout key may still hold a row above it.)
+            let (segment_ord, upper_bound) = (*segment_ord, *upper_bound);
+            // Read to its end in an earlier round: all over the last cut.
+            if !first_round && !round.overlaps(*lower_bound, upper_bound) {
+                continue;
+            }
+
+            if let Some(weakest) = page.weakest()
+                && upper_bound < weakest.prefix.layout_key()
+            {
+                // Nothing in this segment, nor in any later one, can enter the page. (A segment
+                // ending exactly at the weakest layout key may still hold a row above it.)
+                break;
+            }
+            // Before the budget is looked at: a segment with no candidate costs a look in its
+            // dictionary, and the clock costs as much. A pattern nothing matches met the clock at
+            // each of its segments, a fifth of its walk over 70 of them.
+            let Some(scorer) = like.candidates(segment)? else {
+                continue;
+            };
+            tally.segments_opened += 1;
+            if scorer.doc() == TERMINATED {
+                // Nothing matches here: no run to look for an end in.
+                continue;
+            }
+            if !spent && whole.is_spent(&tally) {
+                // Between two segments. What the page holds is not final while a segment left may
+                // hold a row over it, and to cut over them all would give up the page.
+                spent = true;
+                share = bounds.len() - at;
+            }
+            let over_cut;
+            let shared;
+            let (window, budget) = if spent || cut.is_some() {
+                let window = match cut {
+                    // The segments come by descending upper bound: none after this one reaches
+                    // over the cut either.
+                    Some(cut) if upper_bound <= cut => break,
+                    Some(cut) => match round.above(cut) {
+                        Some(above) => {
+                            over_cut = above;
+                            &over_cut
+                        }
+                        None => break,
+                    },
+                    None => &round,
+                };
+                if spent {
+                    shared = whole.share(share, &tally);
+                    (window, &shared)
+                } else {
+                    (window, &whole)
+                }
+            } else {
+                (&round, &whole)
+            };
+            // The first segment of a round to verify this much is put off, where a later one
+            // reaches the candidate: see above the rounds.
+            let defer = (cut.is_none() && !spent && !walk_off(OFF_DEFER))
+                .then(|| bounds.get(at + 1))
+                .flatten()
+                .map(|&reach| (tally.store_reads + allowance, reach));
+            let matches_bound = like.matches_bound(scorer.as_ref());
+            candidates.clear();
+            let mut walk = RegionWalk {
+                segment,
+                segment_ord,
+                columns,
+                window,
+                ties: &ties,
+                key_of,
+                like: &mut *like,
+                store: None,
+                scorer: Some(scorer),
+                before: (tally.postings_scanned, tally.store_reads),
+                defer,
+                deferred: false,
+            };
+            // The runs cost the walk a look at each it reads together and a pass or more of the
+            // postings; the segment read whole costs it every match, in one pass. So few matches
+            // are read whole.
+            let whole_read = |runs: &Runs| {
+                WHOLE_READ_MATCHES
+                    + WHOLE_READ_PAGES * page.limit
+                    + WHOLE_READ_PER_RUN * runs.overlap()
+            };
+            let runs = columns.runs.clone().filter(|runs| {
+                !walk_off(FORCE_WHOLE_READ)
+                    && (walk_off(OFF_WHOLE_READ) || matches_bound as usize > whole_read(runs))
+            });
+            let left = match runs {
+                Some(runs) => {
+                    let whole_read = whole_read(&runs);
+                    walk.walk_runs(
+                        &mut page,
+                        &mut tally,
+                        &mut candidates,
+                        &runs,
+                        (matches_bound, whole_read),
+                        budget,
+                    )?
+                }
+                None => {
+                    #[cfg(test)]
+                    if columns.runs.is_none() {
+                        SEGMENTS_READ_WHOLE.fetch_add(1, Relaxed);
+                    }
+                    walk.scan(
+                        &mut page,
+                        &mut tally,
+                        &mut candidates,
+                        &mut [Region {
+                            from: 0,
+                            to: segment.max_doc(),
+                            run: None,
+                        }],
+                        usize::MAX,
+                    )?;
+                    walk.verify(&mut page, &mut tally, &mut candidates, budget, 0)?
+                }
+            };
+            if let Some(left) = left {
+                if walk.deferred {
+                    deferred = true;
+                } else if !spent {
+                    spent = true;
+                    share = bounds[at + 1..]
+                        .iter()
+                        .filter(|&&bound| bound > left)
+                        .count();
+                }
+                // Read over the cut, a segment leaves a key over it.
+                cut = Some(cut.map_or(left, |cut| cut.max(left)));
+            }
+        }
+        let Some(at) = cut.filter(|_| deferred && !spent) else {
+            break;
+        };
+        // A full page whose last row is over the cut is settled: left to the end, below.
+        if page
+            .weakest()
+            .is_some_and(|weakest| weakest.prefix.layout_key() > at)
+        {
             break;
         }
-        // Before the budget is looked at: a segment with no candidate costs a look in its
-        // dictionary, and the clock costs as much. A pattern nothing matches met the clock at
-        // each of its segments, a fifth of its walk over 70 of them.
-        let Some(scorer) = like.candidates(segment)? else {
-            continue;
-        };
-        tally.segments_opened += 1;
-        if scorer.doc() == TERMINATED {
-            // Nothing matches here: no run to look for an end in.
-            continue;
-        }
-        if !spent && whole.is_spent(&tally) {
-            // Between two segments. What the page holds is not final while a segment left may
-            // hold a row over it, and to cut over them all would give up the page.
-            spent = true;
-            share = bounds.len() - at;
-        }
-        let over_cut;
-        let shared;
-        let (window, budget) = if spent {
-            let window = match cut {
-                // The segments come by descending upper bound: none after this one reaches
-                // over the cut either.
-                Some(cut) if upper_bound <= cut => break,
-                Some(cut) => match window.above(cut) {
-                    Some(above) => {
-                        over_cut = above;
-                        &over_cut
-                    }
-                    None => break,
-                },
-                None => &window,
-            };
-            shared = whole.share(share, &tally);
-            (window, &shared)
-        } else {
-            (&window, &whole)
-        };
-        let matches_bound = like.matches_bound(scorer.as_ref());
-        candidates.clear();
-        let mut walk = RegionWalk {
-            segment,
-            segment_ord,
-            columns: &columns,
-            window,
-            ties: &ties,
-            key_of,
-            like: &mut *like,
-            store: None,
-            scorer: Some(scorer),
-            before: (tally.postings_scanned, tally.store_reads),
-        };
-        // The runs cost the walk a look at each it reads together and a pass or more of the
-        // postings; the segment read whole costs it every match, in one pass. So few matches
-        // are read whole.
-        let whole_read = |runs: &Runs| {
-            WHOLE_READ_MATCHES + WHOLE_READ_PAGES * page.limit + WHOLE_READ_PER_RUN * runs.overlap()
-        };
-        let runs = columns.runs.clone().filter(|runs| {
-            !walk_off(FORCE_WHOLE_READ)
-                && (walk_off(OFF_WHOLE_READ) || matches_bound as usize > whole_read(runs))
-        });
-        let left = match runs {
-            Some(runs) => {
-                let whole_read = whole_read(&runs);
-                walk.walk_runs(
-                    &mut page,
-                    &mut tally,
-                    &mut candidates,
-                    &runs,
-                    (matches_bound, whole_read),
-                    budget,
-                )?
-            }
-            None => {
-                #[cfg(test)]
-                if columns.runs.is_none() {
-                    SEGMENTS_READ_WHOLE.fetch_add(1, Relaxed);
-                }
-                walk.scan(
-                    &mut page,
-                    &mut tally,
-                    &mut candidates,
-                    &mut [Region {
-                        from: 0,
-                        to: segment.max_doc(),
-                        run: None,
-                    }],
-                    usize::MAX,
-                )?;
-                walk.verify(&mut page, &mut tally, &mut candidates, budget, 0)?
-            }
-        };
-        if let Some(left) = left {
-            if !spent {
-                spent = true;
-                share = bounds[at + 1..]
-                    .iter()
-                    .filter(|&&bound| bound > left)
-                    .count();
-            }
-            // Read over the cut, a segment leaves a key over it.
-            cut = Some(cut.map_or(left, |cut| cut.max(left)));
+        #[cfg(test)]
+        WALK_ROUNDS.fetch_add(1, Relaxed);
+        page.entries.retain(|entry| entry.prefix.layout_key() > at);
+        round = window.at_or_under(at);
+        cut = None;
+        allowance = allowance.saturating_mul(4);
+        first_round = false;
+    }
+    #[cfg(test)]
+    if WASTE_PROBE.load(Relaxed) {
+        let keys = std::mem::take(&mut *VERIFIED_KEYS.lock().unwrap());
+        if let Some(weakest) = page.weakest() {
+            let last = weakest.prefix.layout_key();
+            let under = keys.iter().filter(|&&key| key < last).count();
+            VERIFIED_UNDER_THE_PAGE.fetch_add(under as u64, Relaxed);
         }
     }
     let unexamined = cut;
@@ -6980,6 +7098,61 @@ mod tests {
         }
     }
 
+    /// Where segments overlap and the grams nominate far more rows than match, the walk reads
+    /// them in rounds, a segment's verification put off for the segments after it, and the
+    /// pages hold the rows a full read would give, in order.
+    #[rstest]
+    #[timeout(Duration::from_secs(120))]
+    #[tokio::test]
+    async fn overlapping_segments_of_false_candidates_are_read_in_rounds() {
+        let rows = 40_000u64;
+        let options = IndexOptionsPattern {
+            rewrite_wide_segments: RewriteWideSegments::from(false),
+            ..capped_options(8_000)
+        };
+        // Commits of 5000 rows from all over the order, too large to merge under the cap: eight
+        // segments or more, each spanning the order.
+        let sender = make_sender_with_threshold(options, 5_000);
+        // Every row holds the grams of `甲乙丙丁`, and one in 500 the keyword.
+        add_batch(&sender, shuffled(rows), |id| {
+            if id.is_multiple_of(500) {
+                format!("前甲乙丙丁后{id}")
+            } else {
+                format!("甲乙丙之乙丙丁{id}")
+            }
+        })
+        .await;
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert_eq!(stats.tantivy.num_docs, rows);
+        assert!(stats.tantivy.segment_count >= 5, "{:?}", stats.segments);
+        let expected: Vec<i64> = (1..=rows as i64).filter(|id| id % 500 == 0).collect();
+        let rounds = WALK_ROUNDS.load(Relaxed);
+        for page in [7, 20] {
+            let (ascending, _) = all_pages(&sender, "甲乙丙丁", page, SortOrder::Asc).await;
+            assert_eq!(ascending, expected, "ascending by {page}");
+            let (descending, _) = all_pages(&sender, "甲乙丙丁", page, SortOrder::Desc).await;
+            assert!(
+                descending.iter().rev().eq(expected.iter()),
+                "descending by {page}"
+            );
+        }
+        let (ranged, _) = search_ordered(
+            &sender,
+            "甲乙丙丁",
+            50,
+            window(None, Some(sort_key(9_000)), Some(sort_key(15_000))),
+        )
+        .await;
+        let within: Vec<i64> = expected
+            .iter()
+            .copied()
+            .filter(|id| (9_000..=15_000).contains(id))
+            .rev()
+            .collect();
+        assert_eq!(ranged, within, "in a range");
+        assert!(WALK_ROUNDS.load(Relaxed) > rounds);
+    }
+
     /// Where a segment's runs lie among one another and the first pass meets no candidate of a
     /// keyword in few rows, the sweep that follows reads the segment to its end, counting, and
     /// the pages hold the rows a full read would give.
@@ -7353,6 +7526,8 @@ mod tests {
                 }
                 let before = sender.stats(make_index_key()).await.unwrap().walk;
                 let whole_before = SEGMENTS_READ_WHOLE.load(Relaxed);
+                WASTE_PROBE.store(std::env::var("MATRIX_WASTE").is_ok(), Relaxed);
+                let under_before = VERIFIED_UNDER_THE_PAGE.load(Relaxed);
                 let clock = Instant::now();
                 let mut searches = 0u32;
                 let mut returned = 0;
@@ -7380,6 +7555,15 @@ mod tests {
                     per(after.walk_nanos, before.walk_nanos) / 1e3,
                     wall,
                 );
+                if WASTE_PROBE.swap(false, Relaxed) {
+                    // Of the values read, those of candidates under the page's last row.
+                    println!(
+                        "WASTE|{state}|{label}|{shape}|{limit_n}|{:.0}|{:.0}|{:.1}",
+                        per(after.store_reads, before.store_reads),
+                        per(VERIFIED_UNDER_THE_PAGE.load(Relaxed), under_before),
+                        per(after.walk_nanos, before.walk_nanos) / 1e3,
+                    );
+                }
                 // With a budget a request may return a short page: what the whole page costs,
                 // request after request from the cursors, and the longest of the requests.
                 if std::env::var("MATRIX_BUDGET_MS").is_ok() {
@@ -7425,6 +7609,8 @@ mod tests {
                             Ok("after") => OFF_WHOLE_AFTER,
                             // MATRIX_WHOLE=count: the walk whose sweep does not count.
                             Ok("count") => OFF_COUNT_SWEEP,
+                            // MATRIX_WHOLE=defer: the walk that reads a segment to its end.
+                            Ok("defer") => OFF_DEFER,
                             _ => OFF_WHOLE_READ,
                         };
                         WALK_OFF.store([runs_side, FORCE_WHOLE_READ, 0][side], Relaxed);
