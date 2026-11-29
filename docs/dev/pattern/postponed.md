@@ -96,11 +96,13 @@ commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
   rows do not mind. Also left as before: a build in token order with ordering columns, whose
   rows come in no order of the columns. Run against a real scan once, on one node with 600,000
   rows; not yet on a cluster, nor at a size where the estimate matters more.
-- **A keyword in few rows on rows in no order** still costs nearly three times what the
-  segment read whole does (1.45 ms for 0.55 ms, a page of 20 on 2M rows; 1.9 ms before the
-  walk turned to a whole read after a pass that met few). Its bound on the matches is the
-  rarest gram's rows, 25 times the candidates of `用户42号`, and the first pass meets nothing.
-  A bound from two grams' rows, or a sweep that counts, would tell sooner.
+- **A keyword in few rows on rows in no order** still costs up to twice what the segment
+  read whole does (0.9-1.0 ms for 0.55 ms, a page of 20 on 2M rows; 1.9 ms at first, 1.45 ms
+  with the whole read after a pass that met few, and since 2026-11-29 the sweep after a pass
+  that met nothing counts). Its bound on the matches is the rarest gram's rows, 25 times the
+  candidates of `用户42号`, so a first pass is still made, a look at every run, and where it
+  meets a candidate the walk goes on in passes. A closer bound before the first pass would
+  save it; the intersection's own estimate takes the grams for independent and falls short.
 - **The walk reads a segment at a time.** A segment with candidates everywhere and no match is
   verified whole before the next is opened; a merge by key across segments would not.
 
