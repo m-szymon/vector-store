@@ -795,6 +795,32 @@ It stops short of the whole read's cost because the first pass meets nothing, an
 not tell a rare keyword from one whose matches lie at the far end of the order, where a whole
 read costs every match.
 
+##### The sweep after a pass that met nothing counts (2026-11-29)
+
+A pass that met nothing was followed by a sweep that only told the runs holding a candidate
+from the rest, by the first candidate of each. Where the runs lie among one another (eight or
+more read together), the sweep now reads every candidate of a run and counts, for as long as
+the candidates met, at the rate they come, are no more than would have been read whole from
+the start. If that holds to the last run the segment has been read, and its candidates are
+offered; if not, the count is given up, 16 candidates in at the least, and the sweep goes on
+as before. A keyword whose rows are at the far end of every run fails the count in the first
+run or two; one in few rows passes it.
+
+With and without by turns on one index (`MATRIX_WHOLE=count`, `count_chain.sh`), 2M rows, a
+page of 20, keywords in one row of 10,000, walk time:
+
+| rows | without | with | read whole |
+| --- | --- | --- | --- |
+| in no order at all (`MATRIX_RANDOM`) | 1.09-1.28 ms | 0.90-1.02 ms | 0.52-0.59 ms |
+| shuffled sweeps, unrepaired | 0.49-0.80 ms | 0.35-0.55 ms | 0.31-0.37 ms |
+
+Passes 9 to 2 on the second, 5 to 3 on the first, where one segment's first pass does meet a
+candidate and the walk goes as before. What is left over the whole read is the first pass
+itself, a look at every run. A dense keyword at the far end of the order pays 3 us more for
+the sweep (45 to 48 us of 2.3 ms). The stream and settled indexes do not count, their runs
+following one another; cells there and elsewhere that differ by 15% or more between the turns
+do the same passes over the same regions in both.
+
 #### Ordered neighbours are not merged across fresh pieces (2026-11-25)
 
 Two ordered clusters were neighbours, and merged when they fit, with no ordered segment
