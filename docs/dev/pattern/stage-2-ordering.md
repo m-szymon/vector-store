@@ -821,6 +821,41 @@ the sweep (45 to 48 us of 2.3 ms). The stream and settled indexes do not count, 
 following one another; cells there and elsewhere that differ by 15% or more between the turns
 do the same passes over the same regions in both.
 
+##### Overlapping segments read in rounds (2026-11-29)
+
+The walk read a segment to the end of what it could add to the page before it opened the
+next. Where segments overlap and the grams nominate far more rows than match, the first is
+then verified down to wherever its own few matches fill the page, or to its end, while the
+rows the page ends with are near the top of the others. Counted first (`MATRIX_WASTE`): on 2M
+unrepaired rows in 16 or 17 overlapping segments, for a keyword with a match in a thousand
+candidates, a third to nine tenths of the stored values read were of candidates under the
+page's last row; a quarter of all the values the matrix read. On settled and churned
+indexes, none.
+
+So the segments are read in rounds. The first segment of a round to verify eight pages'
+worth of candidates (64 at the least) stops at a candidate a later segment reaches, by that
+segment's upper bound, and the candidate's key is the round's cut: the segments after it are
+read over the cut only, as after a budget's stop, and what the page then holds over the cut
+is final. If that is not a full page, the next round reads at the cut and under it, with
+four times the allowance. Only the first stop of a round is of this kind; the others read
+all they hold over the cut, which any order of reading would. Segments that do not overlap
+never stop so, nor does a keyword whose candidates mostly match.
+
+With and without by turns on one index (`MATRIX_WHOLE=defer`, `defer_chain.sh`), 2M rows at
+a cap of 200k, the keyword with a match in a thousand candidates, walk time:
+
+| rows, page | without | with |
+| --- | --- | --- |
+| in no order at all, page of 20 | 151-190 ms | 64-70 ms |
+| in no order at all, page of 200 | 1.00-1.03 s | 0.66-0.68 s |
+| shuffled sweeps, unrepaired, ascending page of 20 | 111 ms | 56 ms |
+| shuffled sweeps, unrepaired, newest page of 20 | 18 ms | 12 ms |
+| shuffled sweeps, unrepaired, page of 200 | 162 ms | 126 ms |
+
+The whole matrix: 6.5 s to 5.2 s and 1.33 s to 1.14 s on the two unrepaired indexes, and the
+same on the settled and the stream ones (1.03 s, 0.93 s). The other cells of 100 us or more
+that differ by 15% between the turns do the same passes over the same regions in both.
+
 #### Ordered neighbours are not merged across fresh pieces (2026-11-25)
 
 Two ordered clusters were neighbours, and merged when they fit, with no ordered segment

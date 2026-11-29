@@ -103,8 +103,12 @@ commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
   candidates of `用户42号`, so a first pass is still made, a look at every run, and where it
   meets a candidate the walk goes on in passes. A closer bound before the first pass would
   save it; the intersection's own estimate takes the grams for independent and falls short.
-- **The walk reads a segment at a time.** A segment with candidates everywhere and no match is
-  verified whole before the next is opened; a merge by key across segments would not.
+- **The walk reads a segment at a time.** Since 2026-11-29 in rounds where segments overlap
+  and the candidates are mostly false ("Overlapping segments read in rounds"), which took
+  1.5 to 2.7 times off the cells that paid for it. Still not a merge by key: each round opens
+  every overlapping segment again, and the segment that stops a round has read up to four
+  times what the page needed of it. A keyword with a match in a thousand candidates is still
+  64 ms a page on 2M unrepaired rows; storing positions (6) would take the candidates away.
 
 ### 8. Tuning left as found
 
