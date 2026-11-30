@@ -77,6 +77,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tower_http::trace::TraceLayer;
 use tracing::debug;
@@ -1521,6 +1522,7 @@ async fn post_index_like(
                 cursor,
                 min_sort_key,
                 max_sort_key,
+                budget: request.budget_ms.map(Duration::from_millis),
             },
         )
         .await;

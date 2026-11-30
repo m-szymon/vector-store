@@ -598,6 +598,9 @@ pub struct PostIndexLikeRequest {
     /// Restrict the search to rows whose first ordering column is at most (or, when the bound is exclusive, below) this. Only meaningful for an index created with `order_by` columns; ignored otherwise.
     #[serde(default)]
     pub max_sort_value: Option<SortBound>,
+    /// The time this request may take, in milliseconds, when the caller has less left than the index allows a request: the request returns what it has settled by then, with a `next_cursor`. It can only shorten the budget of the index or the node, never extend it. That budget when absent.
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
