@@ -1265,10 +1265,9 @@ Four builds beside the searches of a fifth index, 4 CPUs, six runs each way by t
 One build beside 16 searchers that fill the CPUs, two runs each way: 8327-8883 q/s and a
 p99 of 4.3-4.7 ms against 8772-8856 and 4.2-4.3; the build 41-43 s against 42 s. The
 build's rows are already kept to a tenth there by their class, so the priority adds little.
-A build of 10M rows alone, held by stretch, one run each way: searchable in 78.8 s against
-86.8 s lowered. Earlier pairs of that run differed by as much with no change between them
-(80 and 91 s), so this may be the machine; if it is the change, it is the benchmark's own
-threads, which generate the rows, taking the CPUs from the lowered ones.
+A build of 10M rows alone, held by stretch, three runs each way: searchable in 78.8, 77.7
+and 78.8 s against 86.8, 77.7 and 78.8 s lowered; the one long run was the first of the
+six.
 
 **On upstream's batched changes (2026-11-30).** Upstream reworked how changes reach a
 Tantivy index (#698): a queue for each index, and a task that takes what waits in it and
