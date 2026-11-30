@@ -90,10 +90,15 @@ worst cell of the matrix). Index size not estimated.
 Done (2026-11-23): a commit's rows are held and written in the order of their keys; see "A
 commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
 
-- **Rows in no order that do not come from a build** are still written as they come and
-  repaired: scattered writes through CDC, a bulk load through CDC. Holding them by stretch as
-  a build's are (`tantivy::Stretches`) would delay when they can be searched, which a build's
-  rows do not mind. Also left as before: a build in token order with ordering columns, whose
+- **Rows in no order that do not come from a build.** Since 2026-11-30 the changes read
+  from CDC while the index lags are held by stretch as a build's are ("A load through CDC
+  held by stretch" in `stage-2-ordering.md`): a 10M load is in order 37% sooner, a 3M one no
+  sooner. Left: scattered writes the index keeps up with, and lagging ones on an index with
+  over half a million rows in order, are written as they come and repaired; the cuts are
+  blind to how long the load goes on, so between an eighth and all of its rows are written
+  again; a repair step over a narrow stretch samples the whole fresh tier; the held rows are
+  not counted against the memory limit; a lag that hovers around 3 s ends the hold and
+  starts it again. Not run on a cluster. Also left as before: a build in token order with ordering columns, whose
   rows come in no order of the columns. Run against a real scan once, on one node with 600,000
   rows; not yet on a cluster, nor at a size where the estimate matters more.
 - **A keyword in few rows on rows in no order** still costs up to twice what the segment

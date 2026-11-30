@@ -79,6 +79,20 @@ const STRETCH_SAMPLE_ROWS_EACH: usize = 16;
 /// The most stretches a build is cut into.
 const STRETCH_MAX: usize = 65_536;
 
+/// How many times the rows there are when the stretches of lagging changes are cut the cut has
+/// room for: see `Stretches::cut_open`.
+const OPEN_GROWTH: usize = 8;
+
+/// The most lagging changes held before their stretches are cut, while the index has twice as
+/// many rows in order: see `Stretches::cut_open`.
+const OPEN_UNCUT_ROWS: usize = 262_144;
+
+/// The most keys of lagging changes kept to cut their stretches from: see `Stretches::sample`.
+const OPEN_SAMPLE_KEYS: usize = 65_536;
+
+/// The rows after which a cut of lagging changes that found too few held is tried again.
+const OPEN_RETRY_ROWS: usize = 1024;
+
 /// What a row of a build brings for `Stretches`, besides its key.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BuildRow {
@@ -87,9 +101,24 @@ pub(crate) struct BuildRow {
     pub(crate) token: u64,
     /// The rows a stretch is to end with.
     pub(crate) stretch_rows: u32,
-    /// The fast field that says a document was written where it belongs in the order: 1 on
-    /// the documents written by stretch, 0 on the ones written as they came.
+    /// The fast field that says a document was written where it belongs in the order: the
+    /// index's epoch (`Index::placed_epoch`) on the documents written by stretch, 0 on the
+    /// ones written as they came.
     pub(crate) placed: &'static str,
+    /// For a change read from CDC while the index lags behind the table, not a row of a scan:
+    /// how many of the index's rows are where they belong already, as last counted. Such
+    /// rows are held by stretch as a build's are, in stretches cut for a size nobody knows:
+    /// see `Stretches::cut_open`.
+    pub(crate) lagging: Option<u64>,
+}
+
+/// What the stretches of lagging changes keep, their size being open.
+struct Open {
+    /// The rows of the index's ordered tier when the first of the changes came.
+    ordered: u64,
+    /// The rows taken since the last cut, and how many of them end its room.
+    grown: usize,
+    cut_due: usize,
 }
 
 type HeldRow = (CommitKey, PrimaryId, u64, TantivyDocument, AsyncInProgress);
@@ -128,6 +157,18 @@ struct Stretches {
     /// of a tick.
     since_commit: usize,
     arrived: bool,
+    /// What a document written by stretch is marked with: see `Index::placed_epoch`.
+    epoch: u64,
+    /// Set for lagging changes, whose size is open.
+    open: Option<Open>,
+    /// For lagging changes: keys of the rows that came, each as likely to be here as any
+    /// other, at most `OPEN_SAMPLE_KEYS` of the `sampled` there were. The stretches are cut
+    /// from these and not from the rows held at the time: the fullest stretch is written at
+    /// each commit, so a stretch just written holds next to nothing, the cut found no bound in
+    /// it, and it stayed as wide as it was, for eight times the rows.
+    sample: Vec<CommitKey>,
+    sampled: u64,
+    dice: u64,
 }
 
 /// How many rows a table has, from the tokens of `tokens.len()` of them read by a scan in
@@ -154,8 +195,14 @@ fn estimate_rows(tokens: &mut Vec<u64>) -> Option<u64> {
 }
 
 impl Stretches {
-    fn new(stretch_rows: usize, placed: Field) -> Self {
+    fn new(stretch_rows: usize, placed: Field, epoch: u64, lagging: Option<u64>) -> Self {
         Self {
+            epoch,
+            open: lagging.map(|ordered| Open {
+                ordered,
+                grown: 0,
+                cut_due: usize::MAX,
+            }),
             stretch_rows: stretch_rows.max(1),
             placed,
             bounds: Vec::new(),
@@ -167,15 +214,121 @@ impl Stretches {
             rows: 0,
             since_commit: 0,
             arrived: false,
+            sample: Vec::new(),
+            sampled: 0,
+            dice: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    /// Keeps `key` in the sample of the lagging changes' keys, or not: a reservoir.
+    fn note(&mut self, key: &CommitKey) {
+        self.sampled += 1;
+        if self.sample.len() < OPEN_SAMPLE_KEYS {
+            self.sample.push(key.clone());
+            return;
+        }
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        let at = self.dice % self.sampled;
+        if let Some(kept) = self.sample.get_mut(at as usize) {
+            *kept = key.clone();
         }
     }
 
     fn add(&mut self, row: HeldRow) {
         self.since_commit += 1;
         self.arrived = true;
+        if self.open.is_some() && !self.plain {
+            self.note(&row.0);
+        }
         self.hold(row);
-        if !self.cut && self.rows >= self.cut_at {
-            self.cut();
+        match &mut self.open {
+            // The caller cuts: it knows the index's rows (`cut_open`).
+            Some(open) => open.grown += 1,
+            None if !self.cut && self.rows >= self.cut_at => self.cut(),
+            None => {}
+        }
+    }
+
+    /// Whether the stretches of lagging changes are to be cut now: for the first time, or
+    /// again, the rows having outgrown the last cut's room.
+    fn open_cut_due(&self) -> bool {
+        match &self.open {
+            Some(_) if self.plain => false,
+            Some(_) if !self.cut => self.rows >= self.cut_at,
+            Some(open) => open.grown >= open.cut_due,
+            None => false,
+        }
+    }
+
+    /// Cuts the stretches of lagging changes, the index holding `index_rows` rows.
+    ///
+    /// Nothing says how many rows a load through CDC will bring. The stretches are cut for
+    /// `OPEN_GROWTH` times the rows there are -- the index's and the held ones -- and when the
+    /// rows have grown that much, cut again, for as many times more. A stretch narrower than
+    /// its rows need costs nothing: its segments merge with their neighbours' later. One too
+    /// wide ends past the segment cap and is written again by the repair, with all its rows.
+    /// So each cut starts an epoch: the documents written before it, a stretch of the old cut
+    /// each and so several of the new, stop counting as placed, and the repair moves them,
+    /// and only them, once the index has caught up. A load of 10M rows at a cap of 200,000 is
+    /// cut at 16,000, 240,000 and 1.9M rows, and a fifth of it is written twice, where all of
+    /// it was.
+    ///
+    /// The first cut does the same to the rows the index had in order before: stretches cut
+    /// anew lie across its segments. So it waits until half as many changes are held as there
+    /// were such rows, which then are a third of what there is at most; and an index with
+    /// more in order than twice `OPEN_UNCUT_ROWS` is left alone (`plain`), its lagging changes
+    /// written as they come.
+    fn cut_open(&mut self, index_rows: u64) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if !self.cut {
+            let wanted = (open.ordered as usize).div_ceil(2);
+            if wanted > OPEN_UNCUT_ROWS {
+                self.plain = true;
+                return;
+            }
+            if self.rows < wanted {
+                self.cut_at = wanted;
+                return;
+            }
+        }
+        let total = index_rows as usize + self.rows;
+        // No more stretches than the sample has keys to cut them from.
+        let count = total
+            .saturating_mul(OPEN_GROWTH)
+            .div_ceil(self.stretch_rows)
+            .clamp(2, OPEN_SAMPLE_KEYS / STRETCH_SAMPLE_ROWS_EACH);
+        if self.sample.len() < count * STRETCH_SAMPLE_ROWS_EACH {
+            if self.cut {
+                open.cut_due = open.grown + OPEN_RETRY_ROWS;
+            } else {
+                self.cut_at = count * STRETCH_SAMPLE_ROWS_EACH;
+            }
+            return;
+        }
+        open.grown = 0;
+        open.cut_due = (count * self.stretch_rows).saturating_sub(total).max(1);
+        let held: Vec<HeldRow> = self
+            .buckets
+            .iter_mut()
+            .flat_map(|bucket| bucket.drain(..))
+            .flatten()
+            .collect();
+        self.sample.sort_unstable();
+        self.bounds = (1..count)
+            .map(|stretch| self.sample[stretch * self.sample.len() / count].clone())
+            .collect();
+        self.bounds.dedup();
+        self.cut = true;
+        self.epoch += 1;
+        self.buckets = (0..=self.bounds.len()).map(|_| Vec::new()).collect();
+        self.at.clear();
+        self.rows = 0;
+        for row in held {
+            self.hold(row);
         }
     }
 
@@ -290,6 +443,8 @@ pub(crate) struct Writer {
     /// Whether the last change taken was of a row of a full scan: the index is being built,
     /// and its commits start their indexing threads at a lower priority (`commit_writer`).
     building: bool,
+    /// What a document written where it belongs is marked with: see `Index::placed_epoch`.
+    placed_epoch: u64,
 }
 
 impl Writer {
@@ -322,6 +477,7 @@ impl Writer {
             held_at: HashMap::new(),
             stretches: None,
             building: false,
+            placed_epoch: 1,
         })
     }
 
@@ -339,16 +495,48 @@ impl Writer {
         // to be had, written as the other rows are: see `Stretches`.
         let mut doc = doc;
         self.building = in_progress.is_fullscan();
+        // A lagging change does not go into the stretches a build left: they were cut for the
+        // build's rows, and the index's segments have been merged and split since. It starts
+        // stretches of its own; while the build's last rows are still held, it is written as
+        // it came.
+        let mut build = build;
+        if let (Some(stretches), Some(lagging)) = (&self.stretches, build)
+            && lagging.lagging.is_some()
+            && stretches.open.is_none()
+        {
+            if stretches.rows == 0 {
+                self.stretches = None;
+            } else {
+                doc.add_u64(stretches.placed, 0);
+                build = None;
+            }
+        }
         if let (Some(_), Some(build)) = (&key, build) {
             if self.stretches.is_none() {
                 let placed = self.writer.index().schema().get_field(build.placed)?;
-                self.stretches = Some(Stretches::new(build.stretch_rows as usize, placed));
+                self.stretches = Some(Stretches::new(
+                    build.stretch_rows as usize,
+                    placed,
+                    self.placed_epoch,
+                    build.lagging,
+                ));
             }
             let stretches = self.stretches.as_mut().unwrap();
             if !stretches.plain {
                 in_progress.applied();
                 let key = key.unwrap();
                 stretches.add((key, primary_id, build.token, doc, in_progress));
+                if stretches.open_cut_due() {
+                    let index_rows = self
+                        .writer
+                        .index()
+                        .searchable_segment_metas()?
+                        .iter()
+                        .map(|segment| u64::from(segment.num_docs()))
+                        .sum();
+                    stretches.cut_open(index_rows);
+                    self.placed_epoch = stretches.epoch;
+                }
                 if stretches.plain {
                     self.write_plain();
                 }
@@ -434,12 +622,13 @@ impl Writer {
             return;
         };
         let placed = stretches.placed;
+        let epoch = stretches.epoch;
         let held = stretches.take(first);
         let groups = (held.len() / HELD_GROUP_DOCS).clamp(1, self.threads);
         let size = held.len().div_ceil(groups).max(1);
         let mut group = Vec::with_capacity(size);
         for (_, _, _, mut doc, guard) in held {
-            doc.add_u64(placed, 1);
+            doc.add_u64(placed, epoch);
             group.push(UserOperation::Add(doc));
             self.uncommitted_docs_in_progress_guards.push(guard);
             if group.len() == size {
@@ -498,6 +687,14 @@ impl Writer {
             while self.stretches.as_ref().is_some_and(|held| held.rows > 0) {
                 self.write_stretch(true);
                 self.commit_writer()?;
+            }
+            // Lagging changes that come later are another load: cut anew.
+            if self
+                .stretches
+                .as_ref()
+                .is_some_and(|stretches| stretches.open.is_some())
+            {
+                self.stretches = None;
             }
         }
         self.commit()
@@ -834,6 +1031,11 @@ pub(crate) struct Index<E = ()> {
     writes_waiting: AtomicU64,
     /// Whether a build's rows are held by stretch of the order: see `Stretches`.
     pub(crate) held_by_stretch: std::sync::atomic::AtomicBool,
+    /// What marks a document as written where it belongs in the order (`BuildRow::placed`):
+    /// this number or a later one. It starts at 1 and goes up when the stretches of lagging
+    /// changes are cut (`Stretches::cut_open`), which leaves the documents written by the cut
+    /// before to be placed again.
+    pub(crate) placed_epoch: AtomicU64,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
     pub(crate) state: E,
@@ -892,6 +1094,7 @@ impl<E> Index<E> {
             changes: Mutex::new(VecDeque::new()),
             writes_waiting: AtomicU64::new(0),
             held_by_stretch: std::sync::atomic::AtomicBool::new(false),
+            placed_epoch: AtomicU64::new(1),
             reader,
             schema,
             state,
@@ -1001,6 +1204,8 @@ impl<E> Index<E> {
                     if build.is_some() {
                         self.held_by_stretch
                             .store(writer.holds_by_stretch(), Ordering::Relaxed);
+                        self.placed_epoch
+                            .store(writer.placed_epoch, Ordering::Relaxed);
                     }
                     pending >= commit_threshold
                 }
@@ -1021,9 +1226,15 @@ impl<E> Index<E> {
                     writer.commit()
                 };
                 match committed {
-                    Ok((commit_opstamp, guards)) => self
-                        .reader
-                        .drop_guards_when_searchable(commit_opstamp, guards),
+                    Ok((commit_opstamp, guards)) => {
+                        // The commit of a tick ends the hold of lagging changes.
+                        if tick {
+                            self.held_by_stretch
+                                .store(writer.holds_by_stretch(), Ordering::Relaxed);
+                        }
+                        self.reader
+                            .drop_guards_when_searchable(commit_opstamp, guards)
+                    }
                     Err(err) => error!(
                         "tantivy: failed to commit for {}: {err}",
                         self.reader.inner.key
@@ -1775,6 +1986,61 @@ mod tests {
         assert!(fresh(&before, own) >= threads);
     }
 
+    /// The stretches of lagging changes are cut from the keys that came, not from the rows held
+    /// when they are cut: with half of the order just written, and nothing of it held, the cut
+    /// still puts half of its bounds there.
+    #[test]
+    fn lagging_changes_are_cut_by_the_keys_that_came_whatever_is_held() {
+        const KEYS: u64 = 1_000_000;
+        let mut stretches = Stretches::new(4096, Field::from_field_id(0), 1, Some(0));
+        let mut dice = 0x9E37_79B9_7F4A_7C15u64;
+        let mut written = 0;
+        let mut cuts = 0;
+        for id in 0u64.. {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            let key: CommitKey = Box::new([dice % KEYS]);
+            stretches.add((
+                key,
+                PrimaryId::from(id),
+                0,
+                TantivyDocument::default(),
+                AsyncInProgress::none(),
+            ));
+            if id % 512 == 0 && stretches.cut {
+                written += stretches.take(false).len() as u64;
+            }
+            if let Some(open) = &stretches.open
+                && stretches.cut
+                && open.grown + 1 == open.cut_due
+            {
+                // The lower half of the order written, just before the cut.
+                for _ in 0..stretches.buckets.len() / 2 {
+                    written += stretches.take(true).len() as u64;
+                }
+            }
+            if stretches.open_cut_due() {
+                stretches.cut_open(written);
+                cuts += 1;
+                if cuts == 2 {
+                    break;
+                }
+            }
+        }
+        let below = stretches
+            .bounds
+            .iter()
+            .filter(|bound| bound[0] < KEYS / 2)
+            .count();
+        assert!(stretches.bounds.len() > 200, "{}", stretches.bounds.len());
+        assert!(
+            below * 5 > stretches.bounds.len() * 2 && below * 5 < stretches.bounds.len() * 3,
+            "{below} of {} bounds in the lower half",
+            stretches.bounds.len()
+        );
+    }
+
     /// The rows of a build, which come in no order, are held and written a stretch of the
     /// order at a time: every segment holds the rows of one stretch, marked as placed. A row
     /// keeps its guard until it is written, and one removed while held is not written.
@@ -1811,6 +2077,7 @@ mod tests {
                 token: tokens[id as usize - 1],
                 stretch_rows: 6000,
                 placed: "placed",
+                lagging: None,
             };
             let guard = AsyncInProgress::fullscan(tx.clone());
             let uncommitted = writer

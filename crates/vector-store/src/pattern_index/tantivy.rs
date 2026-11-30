@@ -247,6 +247,11 @@ struct PatternBackend {
     /// Ticks since one last found the CDC changes lagging; back at `LAG_QUIET_TICKS` on a tick
     /// whose changes kept up.
     ticks_since_lag: AtomicU32,
+    /// The rows of the ordered tier, as the last tick counted them: what a lagging change
+    /// brings the writer (`build_row`).
+    ordered_rows: AtomicU64,
+    /// The index's `placed_epoch` as the last tick's work found it: see `sync_epoch`.
+    epoch: AtomicU64,
     /// Set while a tick's work on this index -- learning the layout, a step of the rewrite -- is
     /// running, so that the next tick does not queue more behind it. See `TickWork`.
     tick_running: AtomicBool,
@@ -304,17 +309,27 @@ const STRETCH_MERGE_SEGMENTS: usize = 8;
 #[cfg(test)]
 static BUILD_PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A benchmark test's switch: lagging changes written as they came, as before.
+#[cfg(test)]
+static LAGGING_PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What a row of a build brings to be held by stretch of the order (`tantivy::Stretches`),
 /// for an index whose rows a build brings in no order: one with a segment cap and a repair,
 /// in the scattered order of partitions. A stretch is to end with three fifths of the cap, so
 /// that its segments merge into one with room left beside it. In token order a scan brings
 /// the rows in the index's own order, and its segments are taken as they are.
+///
+/// The changes read from CDC while the index lags behind the table are held the same way,
+/// `lagging` being the rows of its ordered tier: a load through CDC brings rows in no order
+/// as a build does, and the index is seconds behind already, so the hold delays no row that
+/// was about to be searchable. Changes the index keeps up with are written as they come.
 fn build_row(
     table: &RwLock<impl TableSearch>,
     options: &IndexOptionsPattern,
     key_layout: &KeyLayout,
     partition_id: PartitionId,
     primary_id: PrimaryId,
+    lagging: Option<u64>,
 ) -> Option<crate::tantivy::BuildRow> {
     #[cfg(test)]
     if BUILD_PLAIN.load(Relaxed) {
@@ -334,6 +349,7 @@ fn build_row(
         token: key_layout.token_key(&primary_key)?,
         stretch_rows: cap.get() / 5 * 3,
         placed: REPAIRED_FIELD,
+        lagging,
     })
 }
 
@@ -697,6 +713,13 @@ where
             .any(|(segments, _, _)| segments.iter().any(|id| !live.contains(id)))
     }
 
+    /// The merges still running are of segments no longer in the ordered tier.
+    fn demote(&mut self) {
+        for (_, ordered, _) in &mut self.merges {
+            *ordered = false;
+        }
+    }
+
     fn started(&mut self, segments: Vec<SegmentId>, ordered: bool, merge: F) {
         self.merges.push((segments, ordered, merge));
         self.started += 1;
@@ -990,8 +1013,9 @@ struct SegmentColumns {
     layout_max: u128,
     /// The walk reads it only to tell apart rows whose whole prefix is equal.
     primary_id: Column<u64>,
-    /// Whether a repair step placed every row: see `REPAIRED_FIELD`.
-    repaired: bool,
+    /// The lowest epoch any row was placed at, by a repair step or a stretch of a build; 0
+    /// when some row was written as it came: see `REPAIRED_FIELD`.
+    placed: u64,
     /// The segment's doc ids cut into runs in the order of the layout key (see [`Run`]), so
     /// that the walk can start a run at the end its page needs and stop once the run can no
     /// longer enter it, rather than read every posting of the segment. None for a segment of
@@ -1096,16 +1120,18 @@ impl PatternBackend {
             }
         };
         // A segment from before the field existed has no such column: ingested, then.
-        let repaired = segment
+        let placed = segment
             .fast_fields()
             .u64(REPAIRED_FIELD)
-            .is_ok_and(|column| segment.max_doc() > 0 && column.min_value() == 1);
+            .ok()
+            .filter(|_| segment.max_doc() > 0)
+            .map_or(0, |column| column.min_value());
         let mut columns = SegmentColumns {
             slots,
             layout_min,
             layout_max,
             primary_id,
-            repaired,
+            placed,
             runs: None,
         };
         // Deleted rows count: their keys sit where they sat.
@@ -1144,7 +1170,7 @@ impl PatternBackend {
             debug!(
                 "pattern: segment of {} rows, repaired {}, keys {:x}..{:x}: sorted runs {}, coarse {}",
                 segment.max_doc(),
-                columns.repaired,
+                columns.placed,
                 columns.layout_min >> 64,
                 columns.layout_max >> 64,
                 shape(&sorted),
@@ -1180,6 +1206,7 @@ impl PatternBackend {
         // A copy: `columns_for` takes the column cache's lock, which `prune_columns` holds while
         // it would take this one.
         let adopted = self.adopted.lock().unwrap().clone();
+        let epoch = self.epoch.load(Relaxed);
         searcher
             .segment_readers()
             .iter()
@@ -1190,7 +1217,7 @@ impl PatternBackend {
                     min: columns.layout_min,
                     max: columns.layout_max,
                     id: segment.segment_id(),
-                    ordered: columns.repaired || adopted.contains(&segment.segment_id()),
+                    ordered: columns.placed >= epoch || adopted.contains(&segment.segment_id()),
                 }),
                 Err(err) => {
                     warn!(
@@ -1513,9 +1540,10 @@ impl PatternBackend {
 pub(crate) struct PatternRow<'a> {
     pub(crate) text: &'a str,
     pub(crate) prefix: Option<SortPrefix>,
-    /// Placed by a repair step rather than ingested: see `REPAIRED_FIELD`. None for a row of
-    /// a build held by stretch of the order, which the writer marks as it writes it.
-    pub(crate) repaired: Option<bool>,
+    /// The epoch a repair step places the row at, 0 for a row ingested: see `REPAIRED_FIELD`.
+    /// None for a row of a build held by stretch of the order, which the writer marks as it
+    /// writes it.
+    pub(crate) repaired: Option<u64>,
 }
 
 impl PatternBackend {
@@ -1566,10 +1594,7 @@ impl PatternBackend {
             doc.add_u64(schema.get_field(field).unwrap(), prefix.0[slot]);
         }
         if let Some(repaired) = row.repaired {
-            doc.add_u64(
-                schema.get_field(REPAIRED_FIELD).unwrap(),
-                u64::from(repaired),
-            );
+            doc.add_u64(schema.get_field(REPAIRED_FIELD).unwrap(), repaired);
         }
         doc
     }
@@ -1605,6 +1630,7 @@ impl PatternBackend {
     /// so the runs they belong to would wait for a commit that may never come once the writes
     /// stop. Run on every tick, since the reader reloads on its own.
     fn after_reload(&self, state: &PatternIndexState) {
+        self.sync_epoch(state);
         let searcher = state.reader.searcher();
         let mut pieces = self.geometry(&searcher);
         self.prune_columns(searcher.segment_readers());
@@ -1622,7 +1648,13 @@ impl PatternBackend {
         for piece in &mut pieces {
             piece.ordered |= adopted.contains(&piece.id);
         }
-        self.adopt(&mut pieces);
+        // While lagging changes are held by stretch nothing is adopted: a segment alone in its
+        // part of the order now is from before the stretches were cut, and the ones written
+        // by stretch will lie across it.
+        let lagging = self.ticks_since_lag.load(Relaxed) < LAG_QUIET_TICKS;
+        if !(lagging && state.held_by_stretch.load(Relaxed)) {
+            self.adopt(&mut pieces);
+        }
         // A run with a segment already being merged waits for that merge: see `MergesInFlight`.
         // The runs are still cut from every live segment, not from the idle ones alone, which
         // would make a busy segment's neighbours look adjacent and merge them across it into a
@@ -1632,7 +1664,8 @@ impl PatternBackend {
         // once there are several: merged with its neighbours, as ordered segments otherwise
         // are, a stretch would be part of a segment that the rows still to come overfill.
         let building = state.held_by_stretch.load(Relaxed)
-            && (self.scan_rows.load(Relaxed)
+            && (lagging
+                || self.scan_rows.load(Relaxed)
                 || self.ticks_since_scan.load(Relaxed) < SCAN_QUIET_TICKS);
         let runs = if building {
             let tiers = ordered_tier(&pieces);
@@ -1680,6 +1713,18 @@ impl PatternBackend {
             // next reload picks the merged segment up either way.
             let merge = state.lock_writer().merge(&run);
             merging.started(run, ordered, merge);
+        }
+    }
+
+    /// Takes over the index's `placed_epoch`. When it has gone up -- the stretches of lagging
+    /// changes were cut (`tantivy::Stretches::cut_open`) -- every segment so far is out of the
+    /// ordered tier: the adopted ones, and what the merges of ordered segments still running
+    /// will produce.
+    fn sync_epoch(&self, state: &PatternIndexState) {
+        let epoch = state.placed_epoch.load(Relaxed);
+        if self.epoch.swap(epoch, Relaxed) != epoch {
+            self.merging.lock().unwrap().demote();
+            self.adopted.lock().unwrap().clear();
         }
     }
 
@@ -1755,8 +1800,18 @@ impl PatternBackend {
         };
         self.ticks_since_lag.store(since_lag, Relaxed);
         let lagging = since_lag < LAG_QUIET_TICKS;
+        self.sync_epoch(state);
         let pieces = self.geometry(&state.reader.searcher());
         let ordered = ordered_tier(&pieces);
+        self.ordered_rows.store(
+            pieces
+                .iter()
+                .zip(&ordered)
+                .filter(|&(_, &ordered)| ordered)
+                .map(|(piece, _)| u64::from(piece.docs))
+                .sum(),
+            Relaxed,
+        );
         let fresh_rows: u64 = pieces
             .iter()
             .zip(&ordered)
@@ -1781,9 +1836,34 @@ impl PatternBackend {
         if !repair_due(idle, scanning || lagging, fresh_rows, overfull) {
             return;
         }
-        if let Err(err) = repair_step(state, worker) {
-            error!("pattern: repair of {key} failed: {err}");
+        // A step repairs one stretch, and after a load held by stretch the stretches are
+        // narrow, a few thousand fresh rows over each: steps go on until they have moved a
+        // segment's worth, as a step over a wide stretch does. One a tick, 3M such rows were
+        // repaired in 383 s, in 356 steps.
+        let before = self.repair.docs_rewritten.load(Relaxed);
+        loop {
+            match repair_step(state, worker) {
+                Ok(true) if self.repair.docs_rewritten.load(Relaxed) - before < cap => {}
+                Ok(_) => break,
+                Err(err) => {
+                    error!("pattern: repair of {key} failed: {err}");
+                    break;
+                }
+            }
         }
+    }
+
+    /// The rows of the ordered tier, while the changes read from CDC lag behind the table:
+    /// what `build_row` takes for one of them.
+    fn lagging_rows(&self) -> Option<u64> {
+        #[cfg(test)]
+        if LAGGING_PLAIN.load(Relaxed) {
+            return None;
+        }
+        // Not beside a full scan: its rows are held in stretches of their own.
+        (self.ticks_since_lag.load(Relaxed) < LAG_QUIET_TICKS
+            && self.ticks_since_scan.load(Relaxed) >= SCAN_QUIET_TICKS)
+            .then(|| self.ordered_rows.load(Relaxed))
     }
 
     /// Counts a CDC change taken in, `lag` after its write to the table.
@@ -1873,7 +1953,7 @@ fn read_rows(
             PatternRow {
                 text,
                 prefix: Some(columns.prefix(doc_id)),
-                repaired: Some(true),
+                repaired: Some(state.placed_epoch.load(Relaxed)),
             },
         );
         rows.push((
@@ -1936,6 +2016,7 @@ fn split_parts<T>(rows: Vec<(u128, T)>, size: usize) -> Vec<Vec<(u128, T)>> {
 /// Searches take the reader, not this lock. Returns whether rows were moved.
 fn repair_step(state: &PatternIndexState, worker: &Sender<Worker>) -> anyhow::Result<bool> {
     let backend = state.backend();
+    backend.sync_epoch(state);
     let Some(cap) = *backend.options.segment_max_docs.as_ref() else {
         return Ok(false);
     };
@@ -2198,6 +2279,8 @@ fn new_index(
         cdc_lag_millis: AtomicU64::new(0),
         cdc_changes: AtomicU64::new(0),
         ticks_since_lag: AtomicU32::new(LAG_QUIET_TICKS),
+        ordered_rows: AtomicU64::new(0),
+        epoch: AtomicU64::new(1),
         tick_running: AtomicBool::new(false),
         merging: Mutex::new(MergesInFlight::default()),
         options: options.clone(),
@@ -3900,15 +3983,23 @@ pub(crate) fn new(
                             let lag = in_progress.lag();
                             // A build's row is held by stretch of the order, and the writer
                             // says whether it was written where it belongs.
-                            let build = prefix.filter(|_| scanned).and_then(|_| {
-                                build_row(
-                                    table.as_ref(),
-                                    &index.options,
-                                    &index.key_layout,
-                                    partition_id,
-                                    primary_id,
-                                )
+                            // So is a change read from CDC while the index lags behind.
+                            let lagging = lag.and_then(|_| {
+                                let state = indexes.get(&key)?;
+                                state.backend().lagging_rows()
                             });
+                            let build = prefix
+                                .filter(|_| scanned || lagging.is_some())
+                                .and_then(|_| {
+                                    build_row(
+                                        table.as_ref(),
+                                        &index.options,
+                                        &index.key_layout,
+                                        partition_id,
+                                        primary_id,
+                                        lagging,
+                                    )
+                                });
                             indexes
                                 .add_document_with(
                                     primary_id,
@@ -3930,7 +4021,7 @@ pub(crate) fn new(
                                         PatternRow {
                                             text: &document,
                                             prefix,
-                                            repaired: build.is_none().then_some(false),
+                                            repaired: build.is_none().then_some(0),
                                         },
                                     )
                                     },
@@ -7418,6 +7509,104 @@ mod tests {
         assert!(found == expected, "every row, in order");
     }
 
+    /// Sends `ids` as changes read from CDC a minute after they were written. The first few
+    /// go ahead of the rest by more than a tick, which is what tells the index that it lags.
+    async fn send_lagging_rows(
+        sender: &mpsc::Sender<PatternIndex>,
+        ids: impl IntoIterator<Item = u64>,
+        name: fn(u64) -> String,
+    ) {
+        let histogram =
+            prometheus::Histogram::with_opts(prometheus::HistogramOpts::new("lag", "lag")).unwrap();
+        for (sent, primary) in ids.into_iter().enumerate() {
+            let written = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                - Duration::from_secs(60);
+            let guard = AsyncInProgress::cdc(
+                histogram.clone(),
+                crate::Timestamp::from_millis(written.as_millis() as u64),
+            );
+            sender
+                .add_document(test_partition_id(), primary.into(), name(primary), guard)
+                .await
+                .unwrap();
+            if sent == 200 {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+            }
+        }
+    }
+
+    /// A load through CDC that the index lags behind is held by stretch of the order, as a
+    /// build is, in stretches cut again as the load grows: once the index has caught up every
+    /// row is there, in order, in segments that do not overlap, and the repair has written
+    /// again only the rows that came before the last cut.
+    #[rstest]
+    #[timeout(Duration::from_secs(240))]
+    #[tokio::test]
+    async fn a_load_through_cdc_the_index_lags_behind_is_held_by_stretch() {
+        let cap = 8_000;
+        let rows = 200_000u64;
+        let sender = make_sender_with_threshold(capped_options(cap), 2_000);
+        let named: fn(u64) -> String = |id| format!("row{id}将军");
+        // Cut at 16,000 rows for 130,000, and at 130,000 for a million. Written again: the
+        // rows written between the two, few of them here, where most are held still.
+        send_lagging_rows(&sender, shuffled(rows), named).await;
+        let stats = settled(&sender, 200, |stats| {
+            stats.overlap.fresh_rows == 0
+                && !stats.rewrite.pending
+                && stats.tantivy.num_docs == rows
+                && stats.segments.iter().all(|segment| segment.docs <= cap)
+        })
+        .await;
+        assert_eq!(stats.overlap.depth_max, 1, "{:?}", stats.segments);
+        assert!(
+            (1..rows / 2).contains(&stats.rewrite.docs_rewritten),
+            "{:?}",
+            stats.rewrite
+        );
+        let (found, _) = all_pages(&sender, "将军", 1000, SortOrder::Asc).await;
+        assert!(
+            found == (1..=rows as i64).collect::<Vec<_>>(),
+            "every row, in order"
+        );
+    }
+
+    /// Lagging changes fewer than half the rows the index has in order are written as they
+    /// come: stretches cut anew would lie across its segments, and the repair would write
+    /// all of them again.
+    #[rstest]
+    #[timeout(Duration::from_secs(240))]
+    #[tokio::test]
+    async fn lagging_changes_leave_an_index_in_order_as_it_is() {
+        let cap = 20_000;
+        let rows = 120_000u64;
+        let sender = make_sender_with_threshold(capped_options(cap), 2_000);
+        let named: fn(u64) -> String = |id| format!("row{id}将军");
+        let (burst, built): (Vec<u64>, Vec<u64>) = shuffled(rows).partition(|id| id % 6 == 0);
+        searchable(send_build_rows(&sender, built.iter().copied(), named, None).await).await;
+        let in_order = |stats: &PatternStats, rows: u64| {
+            stats.overlap.fresh_rows == 0
+                && !stats.rewrite.pending
+                && stats.tantivy.num_docs == rows
+                && stats.segments.iter().all(|segment| segment.docs <= cap)
+        };
+        let before = settled(&sender, 150, |stats| in_order(stats, built.len() as u64)).await;
+        send_lagging_rows(&sender, burst.iter().copied(), named).await;
+        let stats = settled(&sender, 200, |stats| in_order(stats, rows)).await;
+        assert_eq!(stats.overlap.depth_max, 1, "{:?}", stats.segments);
+        let rewritten = stats.rewrite.docs_rewritten - before.rewrite.docs_rewritten;
+        assert!(
+            rewritten < 2 * burst.len() as u64,
+            "{rewritten} rows written again"
+        );
+        let (found, _) = all_pages(&sender, "将军", 1000, SortOrder::Asc).await;
+        assert!(
+            found == (1..=rows as i64).collect::<Vec<_>>(),
+            "every row, in order"
+        );
+    }
+
     /// A scan that stalls has its held rows written, and goes on into the same stretches:
     /// every row is there once the scan ends, in order.
     #[rstest]
@@ -8470,6 +8659,15 @@ mod tests {
             std::env::var("BUILD_STRETCH").is_ok_and(|stretch| stretch == "off"),
             Relaxed,
         );
+        LAGGING_PLAIN.store(
+            std::env::var("BUILD_STRETCH").is_ok_and(|stretch| stretch == "off"),
+            Relaxed,
+        );
+        // BUILD_SOURCE=cdc: the rows come as changes read from CDC a minute after they were
+        // written, a load the index lags behind, and not as rows of a full scan.
+        let from_cdc = std::env::var("BUILD_SOURCE").is_ok_and(|source| source == "cdc");
+        let lag_histogram =
+            prometheus::Histogram::with_opts(prometheus::HistogramOpts::new("lag", "lag")).unwrap();
         crate::tantivy::RELOAD_INDEXING.store(
             std::env::var("BUILD_RELOAD").is_ok_and(|reload| reload == "indexing"),
             Relaxed,
@@ -8724,15 +8922,32 @@ mod tests {
             .map(|built| {
                 let built = built.clone();
                 let order = build_order.clone();
+                let histogram = lag_histogram.clone();
                 tokio::spawn(async move {
-                    for &primary in order.iter() {
+                    for (sent, &primary) in order.iter().enumerate() {
                         let (tx, _rx) = mpsc::channel(1);
+                        let guard = if from_cdc {
+                            let written = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                - Duration::from_secs(60);
+                            // A reader of CDC lets the runtime go between its batches.
+                            if sent % 1000 == 999 {
+                                tokio::task::yield_now().await;
+                            }
+                            AsyncInProgress::cdc(
+                                histogram.clone(),
+                                crate::Timestamp::from_millis(written.as_millis() as u64),
+                            )
+                        } else {
+                            AsyncInProgress::fullscan(tx)
+                        };
                         built
                             .add_document(
                                 test_partition_id(),
                                 primary.into(),
                                 matrix_name(primary),
-                                AsyncInProgress::fullscan(tx),
+                                guard,
                             )
                             .await
                             .unwrap();
@@ -8760,6 +8975,10 @@ mod tests {
         spent("beside the build", &before, &reading(), searchable);
         let mut repaired = Duration::ZERO;
         if std::env::var("BUILD_REPAIR").is_ok() {
+            // BUILD_REPAIR=trace: what each hold of the writer by a repair step took.
+            if std::env::var("BUILD_REPAIR").is_ok_and(|repair| repair == "trace") {
+                WALK_OFF.fetch_or(OFF_TRACE_REPAIR, Relaxed);
+            }
             phase.store(3, Relaxed);
             let before = reading();
             let started = Instant::now();
