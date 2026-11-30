@@ -1272,6 +1272,70 @@ A build of 10M rows alone, held by stretch, three runs each way: searchable in 7
 and 78.8 s against 86.8, 77.7 and 78.8 s lowered; the one long run was the first of the
 six.
 
+**A load through CDC held by stretch (2026-11-30).** The changes read from CDC while the
+index lags behind its table (the mean lag of a tick's changes over 3 s, the gate that
+already holds the repair back) are held by stretch of the order as a build's rows are, and
+written a stretch a commit, marked as placed. Changes the index keeps up with are written
+as they come, as before: the hold delays only rows that were seconds from being searchable
+anyway. A held row waits until its stretch is the fullest, or until a tick finds no lagging
+change, which writes them all; under a long load that can be most of the load.
+
+Nothing says how many rows such a load will bring, and a build's estimate from the tokens
+does not apply. So the stretches are cut for eight times the rows there are, the index's
+and the held ones, and cut again when the rows have grown that much
+(`Stretches::cut_open`). The bounds are cut from a sample of the keys of all the changes
+that came, each as likely to be in it as any other (`Stretches::sample`, 65,536 keys at
+most, which bounds a cut to 4,096 stretches), and not from the rows held at the time: the
+fullest stretch is written at each commit, so a stretch just written holds next to nothing,
+a cut by the held rows puts no bound in it, and it stays as wide as it was for all the rows
+to come, 600,000 to 1,000,000 of them at a cap of 200,000, one to four such stretches a
+load of 10M rows. A stretch cut too narrow costs nothing, its segments merge with
+their neighbours'; one too wide ends past the cap and is written again whole. Each cut
+therefore starts an epoch (`Index::placed_epoch`): the `repaired` field holds the epoch a
+document was placed at, a segment is in the ordered tier when its lowest is the current
+one, and so the documents written by the cut before -- a stretch of the old cut each,
+several of the new -- go back to the fresh tier and the repair moves them, and only them,
+once the index has caught up. The repair writes the current epoch. Nothing is adopted while
+the hold goes on, and the merges of ordered segments in flight at a cut do not adopt their
+output.
+
+The first cut does the same to whatever the index had in order before. It waits until half
+as many changes are held as there were such rows; an index with more than 524,288 rows in
+order is left alone, its lagging changes written as they come and repaired as before. A
+lagging change beside a full scan is written as it came too, and one that finds the
+stretches a build left starts its own.
+
+The repair after such a load found narrow stretches, a few thousand fresh rows over each,
+and did one a tick: 383 s for 3M rows in 356 steps. It now goes on within a tick until a
+segment's worth is moved.
+
+One index loaded through CDC a minute behind, rows in the order of their tokens, cap
+200,000, 4 CPUs, one run each (`lag_chain.sh`, `BUILD_SOURCE=cdc`, `BUILD_STRETCH=off` for
+the old way):
+
+| rows | lagging changes | searchable in | repaired in | both | rows written again |
+| --- | --- | --- | --- | --- | --- |
+| 3M | as they came | 14.0 s | 51.2 s | 65 s | 3.0M in 15 steps |
+| 3M | held by stretch | 23.6 s | 44.7 s | 68 s | 1.9M in 306 steps |
+| 10M | as they came | 51.1 s | 248.3 s | 299 s | 10.0M in 51 steps |
+| 10M | held by stretch | 67.9 s | 44.6 s | 112 s | 1.8M in 252 steps |
+
+At 10M the index is in order 63% sooner, and the same from one run to the next and
+whether the rows come by token or at random (44 s to 45 s of repair, four runs). At 3M it
+is not sooner: the last cut came at 1.9M rows, so two thirds were written again, in steps
+of 6,000 rows that each sample the whole fresh tier first. What it costs: the rows are
+searchable a third later (the last stretches are written a commit each when the load ends),
+up to a quarter of the rows there were at the last cut are held in memory, uncounted
+against the memory limit, the load's rows are in up to eight small segments a stretch until
+merged, which a search during the load opens, and the 10M index ends at 120 segments for
+69. The sender here is far faster than a CDC reader, so more was held and less written
+before each cut than a real load would see.
+
+Three indexes loaded through CDC in a local cluster, 3M rows, vector-store held to 4 CPUs,
+one run each (`local_settle_3M_config.yaml` of the cluster tests): the index in the table's
+order caught up 1275 s after the load and was in order 80 s later, for 1470 s and 70 s with
+the changes written as they came. Not run on AWS.
+
 **On upstream's batched changes (2026-11-30).** Upstream reworked how changes reach a
 Tantivy index (#698): a queue for each index, and a task that takes what waits in it and
 applies it as one job of the pool, where each change was a job of its own. The series sat
