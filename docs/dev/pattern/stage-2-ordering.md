@@ -2133,6 +2133,103 @@ through CDC with its repair is the same either way (repaired in 33.4 and 34.5 s)
 tasks on the runtime's threads instead gave 19.2-20.2 s, and searches of 135-216 ms beside a
 commit: what #722 removed.
 
+### The places of the grams kept: the `positions` option (2026-11-30)
+
+A keyword longer than `max_gram`, or one tied to an end of the value, was decided by reading
+the stored value of each candidate: the grams say which rows hold all of its pieces, not that
+the pieces stand together. With `'positions': 'true'` the index keeps, for each gram, the place
+of its first character in the value (counted in characters, in the framed value), and such a
+pattern is decided from the postings.
+
+- **What is decided so.** A pattern of one run of literal characters with `%` at neither, one
+  or both ends: `%abcdef%`, `abc%`, `%abc`, `abcdef`. The run is covered with grams of
+  `max_gram` characters end to end, and one more that ends where the run does (`abcdefg` with
+  3: `abc` at 0, `def` at 3, `efg` at 4); a row matches when there is a place such that each
+  gram stands at its own from there (`PhraseDocs` in `pattern_index/like.rs`). A pattern tied
+  to the start asks for place 0. The run's other grams still narrow the rows, the rarest of
+  them, up to `rarest_grams` in all; their places are not read. A pattern of one gram that may
+  stand anywhere reads no places.
+- **What is not.** A pattern with `_`, or with `%` inside: grams and the stored value, as
+  before. So is a pattern that holds a frame mark typed by the user.
+- **Where a value ends.** The places cannot say that the gram `bc\u{3}` ends the value if a
+  value may hold `\u{3}` itself. A value that holds a frame mark of its own gets one more
+  gram, `\u{3}\u{2}` (`gram::MARKED`), which no other value can hold; in a segment where
+  some value has it, the candidates of a pattern tied to the end are checked against the
+  stored values after all.
+- **The tokenizer.** Tantivy's n-gram tokenizer reports place 0 for every gram; the index's
+  wraps it and counts (`gram::Positioned`). An index without the option is built as before.
+
+One index of 2M rows, cap 200,000, 4 CPUs, the matrix of page costs with each cell answered
+with the places and without by turns on the same index (`positions_chain.sh`,
+`MATRIX_POSITIONS=1 MATRIX_AB=positions`; time of the walk for a page, microseconds):
+
+| state of the index | cell | page | without | with |
+| --- | --- | --- | --- | --- |
+| settled | a match in 3000 candidates, newest | 20 | 14,676 | 3,902 |
+| settled | the same | 1000 | 479,811 | 53,792 |
+| settled | 1/9 of the rows, keyword of 4 | 20 | 29.8 | 13.0 |
+| settled | 1/10000, tied to the start | 20 | 267 | 117 |
+| in no order, unrepaired | a match in 3000 candidates, newest | 20 | 85,313 | 64,983 |
+| in no order, unrepaired | the same | 1000 | 1,930,145 | 97,964 |
+| in no order, unrepaired | 1/9 by lead digit, from the middle | 20 | 4,436 | 10,817 |
+
+Over the 75 cells of each state: no stored value read (1.9M and 2.0M without), 33 and 31
+cells faster by a tenth or more, the geometric mean of with over without 0.58 and 0.70, the
+sum of the cells 0.18 s for 1.33 s and 0.82 s for 5.90 s. The cells of keywords up to
+`max_gram` do not change.
+
+What it costs:
+
+- **Size.** 195 MB for 127 MB at 2M rows (+53%): Tantivy keeps places only together with
+  frequencies, and for every gram of the field, not only the longest, which are the ones
+  asked.
+- **Building.** Loaded and repaired in 49-50 s for 34 s, one run each.
+- **A page far into rows in no order.** In the last row of the table the walk reads 77,578
+  postings to find a page of 20 in the middle, and checked 79 stored values for it; with the
+  places each of those postings is checked, 10.8 ms for 4.4. The check is made as the
+  postings are read, not for the rows that reach the page. One cell of 150.
+
+The first version covered the run with its fewest grams and asked no other. A keyword tied to
+the start was then 1.4 to 3.4 times slower than without the places: its first gram is one
+most rows hold. Hence the narrowing by the run's other grams.
+
+Not done: the ScyllaDB side (the option is not in its list, so `CREATE INDEX` rejects it), and
+patterns of several runs.
+
+On AWS (run `f7f4fb79`, plan `aws_hold_positions_config`: two indexes of 10M names up to 32
+characters, one with the places and one without, each asked alone, 64 clients, 60 s a phase,
+the index node an r8g.xlarge; the index with the places asked first, one run):
+
+| keyword | without, q/s | with, q/s | | walk for a query, us | stored values read |
+| --- | --- | --- | --- | --- | --- |
+| 2 characters | 17,502 | 17,566 | 0% | 9.1 to 9.5 | 0 either way |
+| 4 | 17,646 | 17,125 | -3% | 91.5 to 21.9 | 20 to 0 |
+| 8 | 11,351 | 10,138 | -11% | 298 to 335 | 6.3 to 0 |
+| 8, half the rows | 23,506 | 21,550 | -8% | 136 to 148 | 2.8 to 0 |
+| 16 | 12,351 | 8,500 | -31% | 270 to 405 | 2.9 to 0 |
+| 32 | 16,330 | 14,000 | -14% | 199 to 231 | 3.2 to 0 |
+| nothing holds it | 78,677 | 77,160 | -2% | 12.7 to 12.1 | 0 |
+| 2, tied to the start | 18,666 | 19,049 | +2% | 44.7 to 24.7 | 18 to 0 |
+| 8, in order, 2000 writes/s | 10,942 | 9,457 | -14% | 306 to 351 | 6.7 to 0 |
+| 8, half the rows, the same | 22,147 | 20,234 | -9% | 140 to 153 | 2.8 to 0 |
+
+The index is 89.1 bytes a name for 67.3 (+32%). The phases of 2 and 4 characters are bound by
+the client; in the one of 4 the index node was 36% busy for 66%. A long keyword has few
+candidates to read back, three to six a query, and many grams whose places are read: slower
+in every such phase, though only the one of 16 by more than two runs differ. Under the writes
+the index was further behind them, 2.9 s for 1.8 s on average. So an option, not the default:
+for keywords a little over `max_gram` that many rows nearly hold, on an index node that is
+the limit.
+
+The same plan again (run `9c3cdbb2`, 2026-12-02, the index with the places asked first as
+before), without to with, q/s: 2 characters 17,798 to 16,933 (-5%); 4, 17,242 to 16,781 (-3%,
+the index node 32% busy for 60%); 8, 11,500 to 11,572 (+1%); 8 over half the rows, 25,430 to
+22,744 (-11%); 16, 11,978 to 10,070 (-16%); 32, 15,828 to 14,246 (-10%); nothing holds it,
+80,177 to 80,908; 2 tied to the start, 19,108 to 19,692 (+3%); under the writes, 8 in order
+11,188 to 10,451 (-7%) and over half the rows 23,816 to 20,259 (-15%). The same direction in
+both runs; the keyword of 16 loses 16% here for 31% there, so a long keyword costs between a
+tenth and a third, and no single phase is settled by one run.
+
 ### What a segment costs a search that does not open it (2026-12-01)
 
 AWS run `5acc68d0` (plan `aws_stretch_config`: the three indexes built over a loaded table of

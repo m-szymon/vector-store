@@ -81,24 +81,21 @@ it ends; see "A budget for a request" in `stage-2-ordering.md`. Left out, each a
 
 ### 6. Positions option
 
-An index option storing gram positions, so that a keyword past `max_gram` is decided from the
-postings and not the store. Removes the false-candidate cost (11 ms a page of 20, 1.5 s in the
-worst cell of the matrix).
+Done in vector-store (2026-11-30): `'positions': 'true'` keeps the place of each gram, and a
+pattern of one run of characters is decided by them; see "The places of the grams kept" in
+`stage-2-ordering.md`. No stored value is read for such a pattern; the worst cell of the matrix
+goes from 1.9 s to 0.1 s; the index is 53% larger and builds about 45% slower. On AWS (runs
+`f7f4fb79` and `9c3cdbb2`, 10M names of up to 32 characters): 32% larger; a keyword of 4
+characters at the same queries a second with half the index node's CPU; keywords of 8
+characters and more between 1% more and 31% fewer queries a second, 16 characters 31% and
+16% fewer. So an option, not the default. Left:
 
-Implemented 2026-11-30 as `'positions': 'true'` on the branch `pattern-index-poc-followup`,
-and kept there as an option; it is not on this branch. Measured on AWS against an index
-without it in the same run (runs `f7f4fb79` and `9c3cdbb2`, 2026-12-02, 10M names of up to
-32 characters, the option's phases first in both):
-
-- The index is 32% larger, 89 bytes a name for 67.
-- No stored value is read. A keyword of 4 characters gives the same queries a second with
-  the index node at 32-36% of its CPUs for 60-66%.
-- A keyword of 8 characters or more gives fewer queries a second: 16 characters 31% and 16%
-  fewer, 32 characters 14% and 10%, 8 characters 11% fewer and 1% more.
-- Under 2000 writes a second the index lags 2.9 s for 1.8 s (the first run).
-
-So it is not a default. Where it would pay: keywords that meet many false candidates on a
-node with CPUs to spare for the larger postings.
+- **ScyllaDB does not know the option**, so an index cannot be created with it from CQL yet.
+- **Patterns with `_` or an inner `%`** are verified against the stored values as before.
+- **A page far into rows in no order** pays a check per posting read, 2.4 times the old cost
+  in one cell of 150.
+- **Places are kept for every gram**, though only those of `max_gram` characters are asked.
+  A second field for the longest grams alone would keep the size down; not tried.
 
 ### 7. Sorting each commit
 

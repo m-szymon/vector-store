@@ -13,10 +13,15 @@ use crate::QueryError;
 use anyhow::anyhow;
 use regex::Regex;
 use tantivy::DocId;
+use tantivy::DocSet;
+use tantivy::Score;
 use tantivy::SegmentReader;
+use tantivy::TERMINATED;
 use tantivy::TantivyDocument;
 use tantivy::Term;
 use tantivy::index::SegmentId;
+use tantivy::postings::Postings;
+use tantivy::postings::SegmentPostings;
 use tantivy::postings::TermInfo;
 use tantivy::query::AllQuery;
 use tantivy::query::ConstScorer;
@@ -36,6 +41,7 @@ enum Candidates {
     /// The pattern has no gram, so every document is a candidate.
     All(Box<dyn Weight>),
     Grams(GramProbe),
+    Phrase(PhraseProbe),
 }
 
 /// Opens the documents that hold every one of several grams, one segment at a time.
@@ -121,6 +127,247 @@ impl GramProbe {
     }
 }
 
+/// Opens the documents that hold a run of characters, by the places of its grams: what an index
+/// that keeps positions answers a pattern of one run with. Where the grams of [`GramProbe`]
+/// nominate, these decide: grams that cover the run, each found at its place in it, are the run.
+///
+/// The grams that cover the run are few and may be common ones: `\u{2}ab` and `cde` for `abcde%`,
+/// the first in every value that starts with `ab`. So the run's other grams narrow the documents
+/// as in [`GramProbe`], the rarest of them, up to `rarest` grams in all; their places are not
+/// asked. A missing one skips the segment too.
+///
+/// One thing they cannot tell is where a value ends, if a value may hold the end mark itself. A
+/// segment with such a value (it holds [`gram::MARKED`]) has the candidates of a pattern tied to
+/// the end checked against the stored value, as without positions.
+struct PhraseProbe {
+    /// A gram of the run and the places it starts at in the run: none for a gram that only
+    /// narrows the documents. The grams with places come first, unless a miss moved a gram to
+    /// the front.
+    grams: Vec<(Term, Vec<u32>)>,
+    /// How many of `grams` have places.
+    covering: usize,
+    rarest: Option<usize>,
+    at_start: bool,
+    /// The gram of a value with a mark of its own, for a run tied to the end.
+    marked: Option<Term>,
+    field: Field,
+    /// The grams to open in the segment last opened, each with its places.
+    found: Vec<(TermInfo, Vec<u32>)>,
+    /// The segment `found` and `proven` are of.
+    opened: Option<SegmentId>,
+    /// Whether every document the segment last opened gives matches.
+    proven: bool,
+}
+
+impl PhraseProbe {
+    /// `others` are grams of the run; those the phrase holds already are left out.
+    fn new(
+        phrase: gram::Phrase,
+        others: impl Iterator<Item = String>,
+        field: Field,
+        rarest: Option<usize>,
+    ) -> Self {
+        let others: Vec<String> = others
+            .filter(|other| phrase.grams.iter().all(|(gram, _)| gram != other))
+            .collect();
+        let covering = phrase.grams.len();
+        Self {
+            grams: phrase
+                .grams
+                .into_iter()
+                .chain(others.into_iter().map(|gram| (gram, Vec::new())))
+                .map(|(gram, places)| (Term::from_field_text(field, &gram), places))
+                .collect(),
+            covering,
+            rarest,
+            at_start: phrase.at_start,
+            marked: phrase
+                .at_end
+                .then(|| Term::from_field_text(field, gram::MARKED)),
+            field,
+            found: Vec::new(),
+            opened: None,
+            proven: false,
+        }
+    }
+
+    /// The segment's matches, or `None` when it certainly holds none.
+    fn open(&mut self, segment: &SegmentReader) -> anyhow::Result<Option<Box<dyn Scorer>>> {
+        let inverted = segment
+            .inverted_index(self.field)
+            .map_err(|e| anyhow!("pattern: failed to open the term dictionary: {e}"))?;
+        if self.opened != Some(segment.segment_id()) {
+            self.opened = None;
+            self.proven = false;
+            self.found.clear();
+            for i in 0..self.grams.len() {
+                let info = inverted
+                    .get_term_info(&self.grams[i].0)
+                    .map_err(|e| anyhow!("pattern: failed to look a gram up: {e}"))?;
+                let Some(info) = info else {
+                    self.grams[..=i].rotate_right(1);
+                    return Ok(None);
+                };
+                self.found.push((info, self.grams[i].1.clone()));
+            }
+            // Those with places first, then the others by how few documents hold them.
+            self.found
+                .sort_by_key(|(info, places)| (places.is_empty(), info.doc_freq));
+            self.found
+                .truncate(self.covering.max(self.rarest.unwrap_or(usize::MAX)));
+            self.proven = match &self.marked {
+                Some(marked) => inverted
+                    .get_term_info(marked)
+                    .map_err(|e| anyhow!("pattern: failed to look a gram up: {e}"))?
+                    .is_none(),
+                None => true,
+            };
+            self.opened = Some(segment.segment_id());
+        }
+        // One gram that may stand anywhere is the run wherever it is found.
+        let placed = self.at_start
+            || self
+                .found
+                .iter()
+                .map(|(_, places)| places.len())
+                .sum::<usize>()
+                > 1;
+        let mut lists = self
+            .found
+            .iter()
+            .map(|(info, places)| {
+                let (record, places) = if placed && !places.is_empty() {
+                    (IndexRecordOption::WithFreqsAndPositions, places.clone())
+                } else {
+                    (IndexRecordOption::Basic, Vec::new())
+                };
+                let postings = inverted
+                    .read_postings_from_terminfo(info, record)
+                    .map_err(|e| anyhow!("pattern: failed to open a gram's postings: {e}"))?;
+                Ok((postings, places))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // The rarest leads: the others are only asked about its documents.
+        lists.sort_by_key(|(postings, _)| postings.doc_freq());
+        let mut docs = PhraseDocs {
+            lists,
+            at_start: self.at_start,
+            doc: 0,
+            starts: Vec::new(),
+            places: Vec::new(),
+        };
+        let first = docs.lists[0].0.doc();
+        docs.settle(first);
+        Ok(Some(Box::new(docs)))
+    }
+}
+
+/// The documents that hold a run of characters, in doc id order: those that hold all of its
+/// grams, with a place the run can start at such that every gram is at its own place from there.
+struct PhraseDocs {
+    /// Never empty. A gram's postings and the places it starts at in the run, none for a gram
+    /// whose places are not asked.
+    lists: Vec<(SegmentPostings, Vec<u32>)>,
+    at_start: bool,
+    doc: DocId,
+    /// The places in the value the run can start at, by the grams looked at so far.
+    starts: Vec<u32>,
+    places: Vec<u32>,
+}
+
+impl PhraseDocs {
+    /// The first document at or after `doc`, where the leading postings stand, that holds the
+    /// run.
+    fn settle(&mut self, mut doc: DocId) -> DocId {
+        'lead: loop {
+            if doc == TERMINATED {
+                break;
+            }
+            let (lead, others) = self.lists.split_first_mut().unwrap();
+            for (postings, _) in others {
+                let mut other = postings.doc();
+                if other < doc {
+                    other = postings.seek(doc);
+                }
+                if other > doc {
+                    doc = lead.0.seek(other);
+                    continue 'lead;
+                }
+            }
+            if self.holds_the_run() {
+                break;
+            }
+            doc = self.lists[0].0.advance();
+        }
+        self.doc = doc;
+        doc
+    }
+
+    /// Whether the document all the postings stand at holds the run.
+    fn holds_the_run(&mut self) -> bool {
+        let mut first = true;
+        for (postings, places) in &mut self.lists {
+            if places.is_empty() {
+                continue;
+            }
+            self.places.clear();
+            postings.positions(&mut self.places);
+            for &place in places.iter() {
+                // Where the run starts for the gram to be at `place` of it.
+                let starts = self
+                    .places
+                    .iter()
+                    .filter_map(|position| position.checked_sub(place));
+                if std::mem::take(&mut first) {
+                    self.starts.clear();
+                    self.starts.extend(starts);
+                } else {
+                    // Both ascend.
+                    let mut starts = starts.peekable();
+                    self.starts.retain(|&known| {
+                        while starts.next_if(|&start| start < known).is_some() {}
+                        starts.peek() == Some(&known)
+                    });
+                }
+                if self.starts.is_empty() {
+                    return false;
+                }
+            }
+        }
+        // `first` still: no gram's places are asked.
+        first || !self.at_start || self.starts.first() == Some(&0)
+    }
+}
+
+impl DocSet for PhraseDocs {
+    fn advance(&mut self) -> DocId {
+        let doc = self.lists[0].0.advance();
+        self.settle(doc)
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.doc >= target {
+            return self.doc;
+        }
+        let doc = self.lists[0].0.seek(target);
+        self.settle(doc)
+    }
+
+    fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.lists[0].0.doc_freq()
+    }
+}
+
+impl Scorer for PhraseDocs {
+    fn score(&mut self) -> Score {
+        1.0
+    }
+}
+
 /// The grams every stored value matching a LIKE pattern holds, and the matcher a stored value
 /// must still pass when the grams do not prove the match.
 pub(super) struct LikeQuery {
@@ -133,7 +380,8 @@ impl LikeQuery {
     /// `min_gram` and `max_gram` are the lengths of the grams the index keeps. A pattern whose
     /// literal characters all stand in runs shorter than `min_gram` has no gram to look up, and
     /// is a [`QueryError`]. With `rarest_grams`, only that many of the pattern's grams are
-    /// intersected in a segment, the rarest there.
+    /// intersected in a segment, the rarest there. `positions` says the index keeps the places of
+    /// its grams: a pattern of one run of characters is then decided by them.
     pub(super) fn new(
         schema: &Schema,
         field: Field,
@@ -141,11 +389,22 @@ impl LikeQuery {
         min_gram: usize,
         max_gram: usize,
         rarest_grams: Option<usize>,
+        positions: bool,
     ) -> anyhow::Result<Self> {
         let framed = gram::framed_pattern(&parse(pattern));
         let grams = gram::grams(&framed, min_gram, max_gram);
         let matcher = matcher_unless_grams_prove_match(&framed, min_gram, max_gram)?;
-        let candidates = if !grams.is_empty() {
+        let phrase = (positions && matcher.is_some())
+            .then(|| gram::phrase(&framed, min_gram, max_gram))
+            .flatten();
+        let candidates = if let Some(phrase) = phrase {
+            Candidates::Phrase(PhraseProbe::new(
+                phrase,
+                grams.into_iter(),
+                field,
+                rarest_grams,
+            ))
+        } else if !grams.is_empty() {
             let terms = grams
                 .iter()
                 .map(|gram| Term::from_field_text(field, gram))
@@ -175,10 +434,16 @@ impl LikeQuery {
         })
     }
 
-    /// Whether a document that holds every gram may still not match, so that its stored value
-    /// has to be checked (`value_matches`).
+    /// Whether a candidate of the segment last opened may still not match, so that its stored
+    /// value has to be checked (`value_matches`).
     pub(super) fn needs_verification(&self) -> bool {
-        self.matcher.is_some()
+        self.matcher.is_some() && !self.proven()
+    }
+
+    /// Whether the candidates of the segment last opened are matches by the places of their
+    /// grams.
+    fn proven(&self) -> bool {
+        matches!(&self.candidates, Candidates::Phrase(probe) if probe.proven)
     }
 
     /// The documents of `segment` that hold every gram of the pattern, in doc id order, the
@@ -193,6 +458,7 @@ impl LikeQuery {
                 .map(Some)
                 .map_err(|e| anyhow!("pattern: failed to run the query: {e}")),
             Candidates::Grams(probe) => probe.open(segment),
+            Candidates::Phrase(probe) => probe.open(segment),
         }
     }
 
@@ -210,13 +476,19 @@ impl LikeQuery {
                 .map(|info| info.doc_freq)
                 .min()
                 .unwrap_or(0),
+            Candidates::Phrase(probe) => probe
+                .found
+                .iter()
+                .map(|(info, _)| info.doc_freq)
+                .min()
+                .unwrap_or(0),
         }
     }
 
     /// Whether the stored value of a candidate matches the pattern. No value is read when the
     /// grams already prove the match.
     pub(super) fn value_matches(&self, store: &StoreReader, doc_id: DocId) -> anyhow::Result<bool> {
-        let Some(matcher) = &self.matcher else {
+        let Some(matcher) = self.matcher.as_ref().filter(|_| !self.proven()) else {
             return Ok(true);
         };
         let doc: TantivyDocument = store
