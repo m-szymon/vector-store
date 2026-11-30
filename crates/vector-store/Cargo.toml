@@ -34,6 +34,7 @@ in-progress = []
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 async-channel.workspace = true
 async-trait.workspace = true
 axum.workspace = true
