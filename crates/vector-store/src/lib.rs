@@ -1002,6 +1002,26 @@ impl FromStr for RarestGrams {
     }
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, derive_more::AsRef, derive_more::From,
+)]
+/// The time a search request of a pattern index may take before it returns what it has settled,
+/// in place of the node's (`VECTOR_STORE_PATTERN_SEARCH_BUDGET`): the `search_budget_ms` option,
+/// in milliseconds, `'0'` for no limit. The node's when absent.
+pub struct SearchBudgetMs(Option<u64>);
+
+impl FromStr for SearchBudgetMs {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let millis: u64 = s
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("search_budget_ms must be a non-negative integer: {e}"))?;
+        Ok(Self(Some(millis)))
+    }
+}
+
 /// The segment cap of an ordered pattern index that does not set `segment_rows`: the flattest of
 /// the caps measured at 10M rows on 2026-09-30 (`docs/dev/pattern/stage-2-ordering.md`).
 pub const DEFAULT_SEGMENT_ROWS: NonZeroU32 = NonZeroU32::new(200_000).unwrap();
@@ -1144,6 +1164,9 @@ pub struct IndexOptionsPattern {
     pub rarest_grams: RarestGrams,
     /// Whether the place of each gram is kept. The `positions` option.
     pub positions: GramPositions,
+    /// The time a search request may take, where the index sets its own. The
+    /// `search_budget_ms` option.
+    pub search_budget: SearchBudgetMs,
 }
 
 impl IndexOptionsPattern {
@@ -1711,6 +1734,7 @@ mod tests {
             rewrite_wide_segments: RewriteWideSegments::default(),
             rarest_grams: RarestGrams::default(),
             positions: GramPositions::default(),
+            search_budget: SearchBudgetMs::default(),
         };
         assert_eq!(inverted.validated(), IndexOptionsPattern::default());
 
@@ -1726,6 +1750,7 @@ mod tests {
             rewrite_wide_segments: RewriteWideSegments::from(true),
             rarest_grams: RarestGrams::default(),
             positions: GramPositions::default(),
+            search_budget: SearchBudgetMs::default(),
         };
         assert_eq!(
             inverted_ordered.validated(),
@@ -1747,6 +1772,7 @@ mod tests {
             rewrite_wide_segments: RewriteWideSegments::default(),
             rarest_grams: RarestGrams::default(),
             positions: GramPositions::default(),
+            search_budget: SearchBudgetMs::default(),
         };
         assert_eq!(valid.clone().validated(), valid);
         assert_eq!(

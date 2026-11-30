@@ -12,6 +12,7 @@ use crate::PrimaryKey;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -35,13 +36,15 @@ pub(crate) struct Cursor {
 }
 
 /// What an ordered search may return: a direction, the cursor of the previous page, and a range
-/// on the first ordering column, as sort keys of that column's values.
+/// on the first ordering column, as sort keys of that column's values. And the time the caller
+/// gives the request, if less than the index would.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SearchWindow {
     pub(crate) order: Option<SortOrder>,
     pub(crate) cursor: Option<Cursor>,
     pub(crate) min_sort_key: Option<u64>,
     pub(crate) max_sort_key: Option<u64>,
+    pub(crate) budget: Option<Duration>,
 }
 
 /// One page of a pattern search.

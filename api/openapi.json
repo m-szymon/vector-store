@@ -1488,6 +1488,15 @@
           "pattern"
         ],
         "properties": {
+          "budget_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time this request may take, in milliseconds, when the caller has less left than the index allows a request: the request returns what it has settled by then, with a `next_cursor`. It can only shorten the budget of the index or the node, never extend it. That budget when absent.",
+            "minimum": 0
+          },
           "cursor": {
             "type": [
               "string",
