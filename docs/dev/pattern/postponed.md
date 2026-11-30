@@ -185,8 +185,10 @@ beside the searches of other indexes" in `stage-2-ordering.md` for what is done.
   thread, or one background task at a time, would give the searches more and cost the repair
   or the build a third. The searches of 20 ms and more that are left are threads kept from
   a CPU by the writers' and the merges' threads, which run at the searches' own priority
-  ("The long searches beside builds are threads without a CPU"). Those threads at a lower
-  priority took 30% off the p99 in a trial from outside the process; not done in the code.
+  ("The long searches beside builds are threads without a CPU"). Since 2026-11-30 the
+  indexing threads of an index being built run at a lower priority (p99 7.0-8.6 to 4.7-5.3
+  ms). Not lowered: the merges' threads, and the indexing threads under a repair, whose
+  commits are background work as well but whose index takes live writes meanwhile.
 - **Merges are outside the pool.** They run on Tantivy's threads, as the repair's own writing
   of segments does; a place covers only the repair's thread.
 - **The vector index's writes as indexing.** Everything of it is in the search class, its adds,

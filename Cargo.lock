@@ -6515,6 +6515,7 @@ dependencies = [
  "httpclient",
  "human-duration",
  "itertools 0.14.0",
+ "libc",
  "mimalloc",
  "mime",
  "mockall",
