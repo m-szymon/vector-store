@@ -937,6 +937,23 @@ impl FromStr for RewriteWideSegments {
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, derive_more::AsRef, derive_more::From,
 )]
+/// Whether a pattern index keeps the place of each gram in its value: the `positions` option,
+/// off by default. With it a pattern of one run of characters, however long and whether tied to
+/// an end of the value or not, is decided by the grams and no stored value is read for it. The
+/// index is larger for it.
+pub struct GramPositions(bool);
+
+impl FromStr for GramPositions {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_flag("positions", s).map(Self)
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, derive_more::AsRef, derive_more::From,
+)]
 /// The cap on a segment's size for a pattern index that merges by sort range (P3a), or none
 /// to keep Tantivy's default merge policy: the `segment_rows` option. `'0'` turns the cap off;
 /// an index with `order_by` and no `segment_rows` gets [`DEFAULT_SEGMENT_ROWS`].
@@ -1125,6 +1142,8 @@ pub struct IndexOptionsPattern {
     /// How many of a long keyword's rarest grams are intersected; none for all. The
     /// `rarest_grams` option.
     pub rarest_grams: RarestGrams,
+    /// Whether the place of each gram is kept. The `positions` option.
+    pub positions: GramPositions,
 }
 
 impl IndexOptionsPattern {
@@ -1691,6 +1710,7 @@ mod tests {
             segment_max_docs: SegmentMaxDocs::default(),
             rewrite_wide_segments: RewriteWideSegments::default(),
             rarest_grams: RarestGrams::default(),
+            positions: GramPositions::default(),
         };
         assert_eq!(inverted.validated(), IndexOptionsPattern::default());
 
@@ -1705,6 +1725,7 @@ mod tests {
             segment_max_docs: "250000".parse().unwrap(),
             rewrite_wide_segments: RewriteWideSegments::from(true),
             rarest_grams: RarestGrams::default(),
+            positions: GramPositions::default(),
         };
         assert_eq!(
             inverted_ordered.validated(),
@@ -1725,6 +1746,7 @@ mod tests {
             segment_max_docs: SegmentMaxDocs::default(),
             rewrite_wide_segments: RewriteWideSegments::default(),
             rarest_grams: RarestGrams::default(),
+            positions: GramPositions::default(),
         };
         assert_eq!(valid.clone().validated(), valid);
         assert_eq!(

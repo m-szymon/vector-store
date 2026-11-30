@@ -1657,6 +1657,10 @@ impl PatternBackend {
     fn rarest_grams(&self) -> Option<usize> {
         self.options.rarest_grams.as_ref().map(|grams| grams.get())
     }
+
+    fn positions(&self) -> bool {
+        *self.options.positions.as_ref()
+    }
 }
 
 /// What a row contributes to a pattern index: the text to index, and for an index that keeps an
@@ -1672,11 +1676,17 @@ pub(crate) struct PatternRow<'a> {
 
 impl PatternBackend {
     fn build_schema(&self) -> Schema {
-        // Neither term frequencies nor positions are needed: a term is either present in a
-        // value or not, and the n-gram tokenizer reports every position as 0 anyway.
+        // A term is either present in a value or not, and that is all the index keeps unless it
+        // is to keep the place of each gram too (`positions`): Tantivy keeps places only together
+        // with frequencies.
+        let record = if self.positions() {
+            IndexRecordOption::WithFreqsAndPositions
+        } else {
+            IndexRecordOption::Basic
+        };
         let indexing = TextFieldIndexing::default()
             .set_tokenizer(TOKENIZER_NAME)
-            .set_index_option(IndexRecordOption::Basic);
+            .set_index_option(record);
         let text_options = TextOptions::default()
             .set_indexing_options(indexing)
             .set_stored();
@@ -2485,7 +2495,8 @@ fn new_index(
         options: options.clone(),
     };
     let schema = backend.build_schema();
-    let analyzer = gram::build_ngram_analyzer(backend.min_gram(), backend.max_gram())?;
+    let analyzer =
+        gram::build_ngram_analyzer(backend.min_gram(), backend.max_gram(), backend.positions())?;
     let policy = backend.merge_policy();
     let index = Index::with_state(schema, TOKENIZER_NAME, analyzer, key, worker, backend)?;
     if let Some(policy) = policy {
@@ -2837,6 +2848,8 @@ const OFF_COUNT_SWEEP: u32 = 32768;
 /// A run of rows in no order sets a pass's floor, and a pass reads the runs that can no
 /// longer enter the page.
 const OFF_NO_ORDER: u32 = 524_288;
+/// The places of the grams not asked, in an index that keeps them.
+const OFF_POSITIONS: u32 = 131072;
 /// The repair's holds of the writer without a place in the worker pool.
 const OFF_POOL_PLACE: u32 = 8192;
 /// The rows a repair moves deleted by their terms, looked for in every segment.
@@ -4097,6 +4110,7 @@ fn handle_like(
         backend.min_gram(),
         backend.max_gram(),
         backend.rarest_grams(),
+        backend.positions() && !walk_off(OFF_POSITIONS),
     )?;
     let limit: usize = (*limit.as_ref()).into();
     let partition_id = find_partition_id(table.read().unwrap().deref(), index_key)?;
@@ -4463,6 +4477,7 @@ mod tests {
             segment_max_docs: SegmentMaxDocs::default(),
             rewrite_wide_segments: RewriteWideSegments::default(),
             rarest_grams: RarestGrams::default(),
+            positions: crate::GramPositions::default(),
         }
     }
 
@@ -4807,6 +4822,120 @@ mod tests {
 
         // "aaaa" has one distinct gram, so its intersection has one member.
         assert_eq!(search(&sender, "aaaa").await, vec![2, 3]);
+    }
+
+    /// An index that keeps the places of its grams decides by them what the other reads stored
+    /// values for; the answers are the same. With values that hold a frame mark themselves, the
+    /// patterns tied to the end of a value are checked against the stored values after all.
+    #[rstest]
+    #[case::plain(false)]
+    #[case::marked(true)]
+    #[timeout(Duration::from_secs(20))]
+    #[tokio::test]
+    async fn positions_answer_as_the_stored_values_do(#[case] marked: bool) {
+        let plain = make_sender_with_options(options(2, 3, false));
+        let positions = make_sender_with_options(IndexOptionsPattern {
+            positions: true.into(),
+            ..options(2, 3, false)
+        });
+        let mut docs = vec![
+            (1, "abcdef"),
+            (2, "xabcdefx"),
+            (3, "abcabcabc"),
+            (4, "aaaaa"),
+            (5, "aaaaaaa"),
+            (6, "aaaa"),
+            (7, "将军来了吗"),
+            (8, "来了将军"),
+            (9, "ABCDEF"),
+            (10, "abcde"),
+            (11, "bcdef"),
+            (12, "ab"),
+            (13, "abc"),
+            (14, "xxabc"),
+            (15, "abcdxxcdef"),
+            (16, "ab cd ef"),
+        ];
+        if marked {
+            docs.extend([
+                (20, "abc\u{3}x"),
+                (21, "\u{2}abcd"),
+                (22, "x\u{2}abcdef"),
+                (23, "aaaa\u{3}"),
+                (24, "\u{3}\u{2}"),
+            ]);
+        }
+        add_docs(&plain, &docs).await;
+        add_docs(&positions, &docs).await;
+
+        for pattern in [
+            "%abcdef%",
+            "abcdef",
+            "abcd%",
+            "%cdef",
+            "%aaaaaa%",
+            "%aaaaa%",
+            "aaaaa",
+            "%aaaa",
+            "aaaa%",
+            "%abc",
+            "abc%",
+            "abc",
+            "ab",
+            "%bcabca%",
+            "%abcabcabc%",
+            "%abcabcabca%",
+            "%ABCDEF%",
+            "%将军来了%",
+            "将军来了%",
+            "%来了吗",
+            "%来了将军",
+            "%abcdefg%",
+            "%abc_ef%",
+            "%abcd%cdef%",
+            "%b cd e%",
+            "%x",
+        ] {
+            let expected = like_ids(&plain, pattern).await;
+            assert_eq!(like_ids(&positions, pattern).await, expected, "{pattern:?}");
+        }
+        // Not all of them empty.
+        assert_eq!(
+            like_ids(&positions, "%bcde%").await.len(),
+            5 + usize::from(marked)
+        );
+    }
+
+    /// With the places of the grams kept, a keyword past max_gram reads no stored value: where
+    /// `a_verified_search_reads_the_store_for_the_page_only` reads the page's.
+    #[rstest]
+    #[timeout(Duration::from_secs(20))]
+    #[tokio::test]
+    async fn positions_decide_a_long_keyword_without_the_store() {
+        let sender = make_sender_with_options(IndexOptionsPattern {
+            positions: true.into(),
+            ..ordered_options()
+        });
+        // Every row holds each gram of "abcd"; every third holds "abcd".
+        let docs: Vec<(u64, String)> = (1..=30u64)
+            .map(|n| {
+                let text = if n % 3 == 0 { "abcdx" } else { "bcd abc" };
+                (n, format!("x{n}{text}"))
+            })
+            .collect();
+        let docs: Vec<(u64, &str)> = docs.iter().map(|(n, text)| (*n, text.as_str())).collect();
+        add_docs(&sender, &docs).await;
+
+        let (ids, _) = search_ordered(&sender, "abcd", 5, SearchWindow::default()).await;
+        assert_eq!(ids, vec![30, 27, 24, 21, 18]);
+        // Tied to an end of the value.
+        let tied = like(&sender, "%abcdx", 5, SearchWindow::default()).await;
+        assert_eq!(ids_of(&tied.primary_keys), vec![30, 27, 24, 21, 18]);
+        let tied = like(&sender, "x3%", 5, SearchWindow::default()).await;
+        assert_eq!(ids_of(&tied.primary_keys), vec![30, 3]);
+
+        let walk = sender.stats(make_index_key()).await.unwrap().walk;
+        assert_eq!(walk.store_reads, 0, "{walk:?}");
     }
 
     /// Intersecting only the rarest grams lets more candidates through, and the verification drops
@@ -8257,8 +8386,10 @@ mod tests {
         let partition_order: Option<crate::PartitionOrder> = std::env::var("MATRIX_PARTITION")
             .ok()
             .map(|order| order.parse().unwrap());
+        // MATRIX_POSITIONS: an index that keeps the places of its grams.
         let options = IndexOptionsPattern {
             rewrite_wide_segments: RewriteWideSegments::from(state != "unrepaired"),
+            positions: std::env::var("MATRIX_POSITIONS").is_ok().into(),
             ..capped_options(cap)
         };
         let options = match partition_order {
@@ -8374,7 +8505,7 @@ mod tests {
             stats = settled(&sender, 3600, |stats| stats.overlap.fresh_rows == 0).await;
         }
         println!(
-            "MATRIX {state} {rows} rows, cap {cap}: ready in {:.0}s at {} segments, depth {}/{:.2}, {} fresh rows, {} deleted, {} docs",
+            "MATRIX {state} {rows} rows, cap {cap}: ready in {:.0}s at {} segments, depth {}/{:.2}, {} fresh rows, {} deleted, {} docs, {} bytes",
             started.elapsed().as_secs_f64(),
             stats.tantivy.segment_count,
             stats.overlap.depth_max,
@@ -8382,6 +8513,7 @@ mod tests {
             stats.overlap.fresh_rows,
             stats.overlap.rows_deleted,
             stats.tantivy.num_docs,
+            stats.tantivy.size_bytes,
         );
         // The runs of the live segments, lowest key first.
         let live: HashSet<(u32, Option<u64>)> = stats
@@ -8464,6 +8596,8 @@ mod tests {
         // MATRIX_KEYWORD keeps one keyword, MATRIX_SECS the time a cell may take: to profile one.
         let ab: Vec<(&str, u32)> = if std::env::var("MATRIX_AB").is_ok_and(|ab| ab == "no_order") {
             vec![("no_order", OFF_NO_ORDER)]
+        } else if std::env::var("MATRIX_AB").is_ok_and(|ab| ab == "positions") {
+            vec![("positions", OFF_POSITIONS)]
         } else if std::env::var("MATRIX_AB").is_ok() {
             vec![
                 ("take", OFF_TAKE),
