@@ -7525,8 +7525,23 @@ mod tests {
             ..capped_options(60_000)
         };
         // Commits of 4096 rows from all over the order: two sorted runs each, and after the
-        // merges a segment of most of them.
-        let sender = make_sender_with_threshold(options, 4096);
+        // merges a segment of most of them. The tick comes once a second, not twenty times:
+        // a commit it cut short, on a machine that feeds the rows slowly, leaves runs too
+        // short to be read as sorted ones.
+        let sender = new(
+            PatternIndexConfiguration {
+                key: make_index_key(),
+                options,
+                key_layout: test_layout(),
+            },
+            make_table_with_keys(),
+            worker::new(),
+            make_memory_actor(Allocate::Can),
+            Duration::from_secs(1),
+            4096,
+            None,
+            SearchBudget::default(),
+        );
         // `用户42号` is in the rows whose id is 42 over a multiple of 9973, and its rarest
         // gram in a row of a hundred.
         add_batch(&sender, shuffled(rows), |id| {
@@ -7556,7 +7571,13 @@ mod tests {
                 "descending by {page}"
             );
         }
-        assert!(SEGMENTS_COUNTED_WHOLE.load(Relaxed) > counted);
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert!(
+            SEGMENTS_COUNTED_WHOLE.load(Relaxed) > counted,
+            "{:?} {:?}",
+            stats.merges,
+            stats.segments
+        );
     }
 
     static MATRIX_ROWS: AtomicU64 = AtomicU64::new(0);
