@@ -7153,6 +7153,237 @@ mod tests {
         assert!(WALK_ROUNDS.load(Relaxed) > rounds);
     }
 
+    /// Sends `ids` as rows of a full scan, each named by `name`, and returns what their guards
+    /// answer on once the index has made them searchable. The rows in `watched` report on
+    /// `applied` once the index has taken them, as the monitor of an index waits for before it
+    /// sends a change of the same row.
+    async fn send_build_rows(
+        sender: &mpsc::Sender<PatternIndex>,
+        ids: impl IntoIterator<Item = u64>,
+        name: fn(u64) -> String,
+        watched: Option<(&HashSet<u64>, &mpsc::UnboundedSender<PrimaryId>)>,
+    ) -> Vec<mpsc::Receiver<()>> {
+        let mut acks = Vec::new();
+        for primary in ids {
+            let (tx, rx) = mpsc::channel(1);
+            let mut guard = AsyncInProgress::fullscan(tx);
+            if let Some((watched, applied)) = watched
+                && watched.contains(&primary)
+            {
+                guard = guard.applying(crate::async_in_progress::Applied::new(
+                    primary.into(),
+                    applied.clone(),
+                ));
+            }
+            sender
+                .add_document(test_partition_id(), primary.into(), name(primary), guard)
+                .await
+                .unwrap();
+            acks.push(rx);
+        }
+        acks
+    }
+
+    async fn searchable(acks: Vec<mpsc::Receiver<()>>) {
+        for mut ack in acks {
+            ack.recv().await;
+        }
+    }
+
+    /// A build held by stretch of the order takes the changes that come while it goes on: a
+    /// row removed or written again after the build's copy was taken, held or written by then,
+    /// is gone or there once, as it was written last.
+    #[rstest]
+    #[timeout(Duration::from_secs(120))]
+    #[tokio::test]
+    async fn a_build_held_by_stretch_takes_the_changes_that_come_meanwhile() {
+        let rows = 30_000u64;
+        // Two stretches by the estimate from the first rows, which ends each under the cap.
+        let sender = make_sender_with_threshold(capped_options(20_000), 2_000);
+        let named: fn(u64) -> String = |id| format!("row{id}将军");
+        let order: Vec<u64> = shuffled(rows).collect();
+        let (first, rest) = order.split_at(20_000);
+        // Every hundredth row sent so far is removed, and the one after it written again.
+        let removed: HashSet<u64> = first.iter().copied().step_by(100).collect();
+        let rewritten: HashSet<u64> = first.iter().copied().skip(1).step_by(100).collect();
+        let watched: HashSet<u64> = removed.union(&rewritten).copied().collect();
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+        let mut acks = send_build_rows(
+            &sender,
+            first.iter().copied(),
+            named,
+            Some((&watched, &applied_tx)),
+        )
+        .await;
+        for _ in 0..watched.len() {
+            applied_rx.recv().await.unwrap();
+        }
+        // Some of them are held still: the build keeps 8192 rows.
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert!(
+            stats.tantivy.num_docs < 20_000,
+            "{}",
+            stats.tantivy.num_docs
+        );
+        for &primary in removed.iter().chain(&rewritten) {
+            sender
+                .remove_document(primary.into(), AsyncInProgress::none())
+                .await
+                .unwrap();
+        }
+        for &primary in &rewritten {
+            sender
+                .add_document(
+                    test_partition_id(),
+                    primary.into(),
+                    format!("row{primary}元帅"),
+                    AsyncInProgress::none(),
+                )
+                .await
+                .unwrap();
+        }
+        acks.extend(send_build_rows(&sender, rest.iter().copied(), named, None).await);
+        searchable(acks).await;
+        let stats = settled(&sender, 90, |stats| {
+            stats.overlap.fresh_rows == 0 && stats.tantivy.num_docs == rows - removed.len() as u64
+        })
+        .await;
+        assert_eq!(stats.overlap.rows_deleted, 0, "{:?}", stats.overlap);
+
+        let (generals, _) = all_pages(&sender, "将军", 500, SortOrder::Asc).await;
+        let expected: Vec<i64> = (1..=rows)
+            .filter(|id| !watched.contains(id))
+            .map(|id| id as i64)
+            .collect();
+        assert!(
+            generals == expected,
+            "the rows left as the build brought them"
+        );
+        let (marshals, _) = all_pages(&sender, "元帅", 500, SortOrder::Asc).await;
+        let mut expected: Vec<i64> = rewritten.iter().map(|&id| id as i64).collect();
+        expected.sort_unstable();
+        assert_eq!(marshals, expected);
+        let (rows_of_them, _) = all_pages(&sender, "row", 500, SortOrder::Asc).await;
+        assert_eq!(rows_of_them.len() as u64, rows - removed.len() as u64);
+    }
+
+    /// A build that brings more rows than the first ones told ends with stretches past the
+    /// cap, which the repair splits; one that brings fewer, with stretches far under it, which
+    /// merge. Either way every row is there, in order, in segments that do not overlap.
+    #[rstest]
+    #[case::more_rows_than_estimated(true)]
+    #[case::fewer_rows_than_estimated(false)]
+    #[timeout(Duration::from_secs(180))]
+    #[tokio::test]
+    async fn a_build_held_by_stretch_ends_in_order_whatever_its_estimate(#[case] more: bool) {
+        let sender = make_sender_with_threshold(capped_options(8_000), 2_000);
+        let named: fn(u64) -> String = |id| format!("row{id}将军");
+        let ids: Vec<u64> = if more {
+            // In no order of the tokens, the first rows are a table of their own number: four
+            // stretches for 60,000 rows.
+            shuffled(60_000).collect()
+        } else {
+            // The lowest tokens of a table of 200,000 rows, as a scan reads them: stretches
+            // for 200,000, and the scan ends at 30,000.
+            let mut table: Vec<u64> = (1..=200_000).collect();
+            table.sort_by_cached_key(|&id| partition_place(id, crate::PartitionOrder::Token));
+            table.truncate(30_000);
+            table
+        };
+        let rows = ids.len() as u64;
+        searchable(send_build_rows(&sender, ids.iter().copied(), named, None).await).await;
+        let cap = 8_000;
+        let stats = settled(&sender, 150, |stats| {
+            stats.overlap.fresh_rows == 0
+                && stats.tantivy.num_docs == rows
+                && stats.segments.iter().all(|segment| segment.docs <= cap)
+        })
+        .await;
+        assert_eq!(stats.overlap.depth_max, 1, "{:?}", stats.segments);
+        assert_eq!(
+            stats.rewrite.docs_rewritten > 0,
+            more,
+            "{:?}",
+            stats.rewrite
+        );
+        let mut expected: Vec<i64> = ids.iter().map(|&id| id as i64).collect();
+        expected.sort_unstable();
+        let (found, _) = all_pages(&sender, "将军", 1000, SortOrder::Asc).await;
+        assert!(found == expected, "every row, in order");
+    }
+
+    /// A scan that stalls has its held rows written, and goes on into the same stretches:
+    /// every row is there once the scan ends, in order.
+    #[rstest]
+    #[timeout(Duration::from_secs(120))]
+    #[tokio::test]
+    async fn a_build_held_by_stretch_goes_on_after_its_scan_stalled() {
+        let rows = 30_000u64;
+        let sender = make_sender_with_threshold(capped_options(20_000), 2_000);
+        let named: fn(u64) -> String = |id| format!("row{id}将军");
+        let order: Vec<u64> = shuffled(rows).collect();
+        let (first, rest) = order.split_at(18_000);
+        let acks = send_build_rows(&sender, first.iter().copied(), named, None).await;
+        // Nothing comes for some ticks: what is held is written, and the rows can be searched.
+        searchable(acks).await;
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert_eq!(stats.tantivy.num_docs, 18_000);
+        searchable(send_build_rows(&sender, rest.iter().copied(), named, None).await).await;
+        let stats = settled(&sender, 90, |stats| {
+            stats.overlap.fresh_rows == 0 && stats.tantivy.num_docs == rows
+        })
+        .await;
+        assert_eq!(stats.overlap.depth_max, 1, "{:?}", stats.segments);
+        let (found, _) = all_pages(&sender, "将军", 1000, SortOrder::Asc).await;
+        assert!(
+            found == (1..=rows as i64).collect::<Vec<_>>(),
+            "every row, in order"
+        );
+    }
+
+    /// The rounds and a budget both stop a walk short: together, the pages that follow from
+    /// the cursors still hold every match once, in order.
+    #[rstest]
+    #[timeout(Duration::from_secs(180))]
+    #[tokio::test]
+    async fn rounds_under_a_budget_lose_no_row_and_no_order() {
+        let rows = 40_000u64;
+        let options = IndexOptionsPattern {
+            rewrite_wide_segments: RewriteWideSegments::from(false),
+            ..capped_options(8_000)
+        };
+        // Postings count against it too: enough for a round or two of a page of 7, whose
+        // first allowance is 64 values, and short of the rounds the page takes.
+        let budget = SearchBudget {
+            time: None,
+            work: Some(3_000),
+        };
+        let sender = make_sender_with_budget(options, 5_000, budget);
+        add_batch(&sender, shuffled(rows), |id| {
+            if id.is_multiple_of(500) {
+                format!("前甲乙丙丁后{id}")
+            } else {
+                format!("甲乙丙之乙丙丁{id}")
+            }
+        })
+        .await;
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert_eq!(stats.tantivy.num_docs, rows);
+        assert!(stats.tantivy.segment_count >= 5, "{:?}", stats.segments);
+        let newest_first: Vec<i64> = (1..=rows as i64).rev().filter(|id| id % 500 == 0).collect();
+        let rounds = WALK_ROUNDS.load(Relaxed);
+        for limit_n in [7, 10_000] {
+            let (ids, short) = pages_by_cursor(&sender, "甲乙丙丁", limit_n, None).await;
+            assert_eq!(ids, newest_first, "pages of {limit_n}");
+            assert!(short > 0, "pages of {limit_n}: the budget cut none");
+            let (ids, _) =
+                pages_by_cursor(&sender, "甲乙丙丁", limit_n, Some(SortOrder::Asc)).await;
+            let oldest_first: Vec<i64> = newest_first.iter().rev().copied().collect();
+            assert_eq!(ids, oldest_first, "pages of {limit_n}, ascending");
+        }
+        assert!(WALK_ROUNDS.load(Relaxed) > rounds);
+    }
+
     /// Where a segment's runs lie among one another and the first pass meets no candidate of a
     /// keyword in few rows, the sweep that follows reads the segment to its end, counting, and
     /// the pages hold the rows a full read would give.
