@@ -157,6 +157,25 @@ impl From<watch::Receiver<Arc<Config>>> for SearchBudgetSource {
 }
 
 impl SearchBudget {
+    /// The budget of one request: the index's own time (`search_budget_ms`, zero for no limit)
+    /// in place of the node's, and no more than the time the request brings. A request can
+    /// shorten what the node's workers are asked for, never extend it. A request's time is at
+    /// least a millisecond: a caller out of time still gets a cursor to go on from.
+    fn for_request(self, index: Option<Duration>, request: Option<Duration>) -> Self {
+        let time = match index {
+            Some(time) => (!time.is_zero()).then_some(time),
+            None => self.time,
+        };
+        let request = request.map(|time| time.max(Duration::from_millis(1)));
+        Self {
+            time: match (time, request) {
+                (Some(time), Some(request)) => Some(time.min(request)),
+                (time, request) => time.or(request),
+            },
+            ..self
+        }
+    }
+
     /// The budget a configuration asks for. A time of zero is no limit.
     fn of(config: &Config) -> Self {
         let time = config
@@ -4177,6 +4196,7 @@ pub(crate) fn new(
         };
         debug!("pattern index actor starting for {key}");
         let options = index.options.clone();
+        let index_budget = options.search_budget.as_ref().map(Duration::from_millis);
         let key_layout = index.key_layout.clone();
         let mut indexes = Indexes::new(
             key.clone(),
@@ -4293,7 +4313,8 @@ pub(crate) fn new(
                                 continue;
                             };
                             let table = Arc::clone(&table);
-                            let search_budget = (search_budget.0)();
+                            let search_budget =
+                                (search_budget.0)().for_request(index_budget, window.budget);
                             #[cfg(test)]
                             let (received, sent) = (Instant::now(), Arc::new(Mutex::new(None)));
                             #[cfg(test)]
@@ -4478,6 +4499,7 @@ mod tests {
             rewrite_wide_segments: RewriteWideSegments::default(),
             rarest_grams: RarestGrams::default(),
             positions: crate::GramPositions::default(),
+            search_budget: crate::SearchBudgetMs::default(),
         }
     }
 
@@ -4716,6 +4738,7 @@ mod tests {
             }),
             min_sort_key,
             max_sort_key,
+            budget: None,
         }
     }
 
@@ -6383,6 +6406,7 @@ mod tests {
                 cursor: None,
                 min_sort_key: Some(sort_key(2)),
                 max_sort_key: Some(sort_key(3)),
+                budget: None,
             },
         )
         .await;
@@ -9837,6 +9861,56 @@ mod tests {
 
     /// A request reads its budget from the configuration as it starts: a reload changes it for
     /// the requests that follow, without a restart.
+    /// An index's own budget stands in place of the node's, and a request's only shortens
+    /// whichever applies.
+    #[test]
+    fn a_request_shortens_the_budget_and_an_index_replaces_the_nodes() {
+        let millis = Duration::from_millis;
+        let node = |time: Option<u64>| SearchBudget {
+            time: time.map(millis),
+            work: None,
+        };
+        let time = |budget: SearchBudget| budget.time.map(|time| time.as_millis() as u64);
+
+        assert_eq!(time(node(Some(50)).for_request(None, None)), Some(50));
+        // The request's, where it is the shorter.
+        assert_eq!(
+            time(node(Some(50)).for_request(None, Some(millis(20)))),
+            Some(20)
+        );
+        assert_eq!(
+            time(node(Some(50)).for_request(None, Some(millis(80)))),
+            Some(50)
+        );
+        // A node without a limit takes the request's.
+        assert_eq!(
+            time(node(None).for_request(None, Some(millis(80)))),
+            Some(80)
+        );
+        // The index's in place of the node's, longer or shorter, or none at all.
+        assert_eq!(
+            time(node(Some(50)).for_request(Some(millis(200)), None)),
+            Some(200)
+        );
+        assert_eq!(
+            time(node(Some(50)).for_request(Some(millis(10)), None)),
+            Some(10)
+        );
+        assert_eq!(
+            time(node(Some(50)).for_request(Some(Duration::ZERO), None)),
+            None
+        );
+        assert_eq!(
+            time(node(Some(50)).for_request(Some(millis(200)), Some(millis(120)))),
+            Some(120)
+        );
+        // A caller out of time still gets a request that can settle something.
+        assert_eq!(
+            time(node(Some(50)).for_request(None, Some(Duration::ZERO))),
+            Some(1)
+        );
+    }
+
     #[test]
     fn the_search_budget_follows_a_configuration_reload() {
         let config = |budget| {

@@ -70,10 +70,14 @@ the same name).
 Done (2026-11-23): a request has a budget of time and returns a short page with a cursor when
 it ends; see "A budget for a request" in `stage-2-ordering.md`. Left out, each a small addition:
 
-- **A budget in the request.** ScyllaDB knows how much of the statement's timeout is left and
-  could send a smaller budget with a request. The node's 50 ms is far under any timeout in use.
-- **A budget per index**, as an index option. The budget is about the node's workers, which its
-  indexes share; no measurement asks for two indexes with different ones.
+- **A budget in the request.** Done in vector-store (2026-11-30): a request may bring
+  `budget_ms`, which shortens the budget the index would give it and never extends it
+  (`SearchBudget::for_request`). ScyllaDB sends the time its statement has left for asking
+  the index: see the ScyllaDB branch `pattern-index-poc-followup`.
+- **A budget per index.** Done in vector-store (2026-11-30): the `search_budget_ms` option
+  stands in place of the node's `VECTOR_STORE_PATTERN_SEARCH_BUDGET` for that index, `'0'`
+  for no limit. No measurement asks for it yet; it is there for an index whose pages are
+  known to be dear, or one that must answer in one request.
 - **Reading the rows of one round while the node works on the next.** ScyllaDB does the two in
   turn. It would shorten a page of several rounds.
 - **Unsorted segments.** A request over one takes its whole reading and as much again, not the

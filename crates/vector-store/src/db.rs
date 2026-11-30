@@ -38,6 +38,7 @@ use crate::Positions;
 use crate::Quantization;
 use crate::RarestGrams;
 use crate::RewriteWideSegments;
+use crate::SearchBudgetMs;
 use crate::SegmentMaxDocs;
 use crate::SpaceType;
 use crate::TableName;
@@ -641,6 +642,7 @@ fn pattern_index_options(options: &BTreeMap<String, String>) -> IndexOptionsPatt
     };
     let rarest_grams: RarestGrams = parse_index_option(options, "rarest_grams");
     let positions: GramPositions = parse_index_option(options, "positions");
+    let search_budget: SearchBudgetMs = parse_index_option(options, "search_budget_ms");
     let partition_order: PartitionOrder = parse_index_option(options, "partition_order");
     IndexOptionsPattern {
         min_gram,
@@ -652,6 +654,7 @@ fn pattern_index_options(options: &BTreeMap<String, String>) -> IndexOptionsPatt
         rewrite_wide_segments,
         rarest_grams,
         positions,
+        search_budget,
     }
     .validated()
 }
@@ -1791,6 +1794,15 @@ pub(crate) mod tests {
         // The places of the grams are kept only when asked for.
         assert!(!*ordered.positions.as_ref());
         assert!(*options(&[("positions", "true")]).positions.as_ref());
+
+        // An index's own budget for a search request; the node's without one.
+        assert_eq!(*ordered.search_budget.as_ref(), None);
+        assert_eq!(
+            *options(&[("search_budget_ms", "20")])
+                .search_budget
+                .as_ref(),
+            Some(20)
+        );
     }
 
     #[test]
