@@ -2649,6 +2649,9 @@ static VERIFIED_UNDER_THE_PAGE: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static WALK_TRACE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+static WALK_TRACE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Rounds after the first that ordered walks made, for a test.
 #[cfg(test)]
 static WALK_ROUNDS: AtomicU64 = AtomicU64::new(0);
@@ -3104,6 +3107,13 @@ impl RegionWalk<'_> {
         let mut width = ((2 * page.limit) as f64 / density.min(1.0) / among as f64)
             .ceil()
             .clamp(1.0, f64::from(u32::MAX)) as u32;
+        #[cfg(test)]
+        if WALK_TRACE_NOW.load(Relaxed) {
+            println!(
+                "WALKRUNS {} runs unread, {among} among the top run's rows, first stretch {width} doc ids each",
+                unread.len()
+            );
+        }
         // The matches a run offers of its stretch, which grow with it.
         let mut take = if walk_off(OFF_TAKE) {
             usize::MAX
@@ -3215,6 +3225,16 @@ impl RegionWalk<'_> {
                 .iter()
                 .map(|region| u64::from(region.to - region.from))
                 .sum::<u64>();
+            #[cfg(test)]
+            let (pass_rows, pass_width, pass_take, pass_runs) = (
+                regions
+                    .iter()
+                    .map(|region| u64::from(region.to - region.from))
+                    .sum::<u64>(),
+                width,
+                take,
+                regions.len(),
+            );
             probe(0, 1, None);
             let clock = cfg!(test).then(Instant::now);
             self.scan(page, tally, candidates, &mut regions, take)?;
@@ -3230,6 +3250,15 @@ impl RegionWalk<'_> {
                 if unread_at(run, at) {
                     unread.push((best(run, at), index));
                 }
+            }
+            #[cfg(test)]
+            if WALK_TRACE_NOW.load(Relaxed) {
+                println!(
+                    "WALKPASS stretch {pass_width}, {pass_runs} runs read {pass_rows} rows over the floor, {} matches of {pass_take} a run at most; the page holds {} of {}",
+                    tally.postings_scanned - scanned,
+                    page.entries.len(),
+                    page.limit,
+                );
             }
             // A pass that met no match: the matches lie apart from the end the page is read
             // from, and the runs between, read a stretch a pass, are as many passes. One pass of
@@ -3446,6 +3475,8 @@ fn collect_matches_ordered(
     let mut allowance = (DEFER_PAGES * limit).max(DEFER_READS) as u64;
     #[cfg(test)]
     let tracing = WALK_TRACE_NEXT.swap(false, Relaxed);
+    #[cfg(test)]
+    WALK_TRACE_NOW.store(tracing, Relaxed);
     let mut round = window.clone();
     let mut first_round = true;
     loop {
