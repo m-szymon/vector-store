@@ -213,12 +213,26 @@ beside the searches of other indexes" in `stage-2-ordering.md` for what is done.
   as they were (`HEAT_NO_HOLD_BOUND=1` switches the hold's bound off). The bound has a fast
   test, `a_step_over_a_wide_segment_moves_only_its_range`: a first commit of the lowest rows
   and one row above every other is such a segment at 3,000 rows.
-- **Single cells of the page-cost matrix swing 3-5x between builds of one index.** Measured
+- **Single cells of the page-cost matrix swing 3-6x between builds of one index.** Measured
   2026-11-19 at six commits from `69aeb32` to `2044e34`, one build of the index each: on an
   unrepaired index of 10M rows a keyword in one row of five, page of 1000, scanned 35k-57k
   postings at four commits and 170k and 398k at two; on a stream index of 2M rows two cells
-  scanned 5x more at one commit. No commit orders them: `69aeb32`, whose three runs of
-  2026-11-18 scanned 37k-59k, scanned 170k. Runs of one binary agreed with each other (three
-  of three, twice), which made it read as a step. What differs between a cheap layout and a
-  dear one is not known. Until it is, a comparison between builds decides nothing under about
-  5x in one cell; the same index with a mechanism off and on by turns (`MATRIX_AB`) does.
+  scanned 5x more at one commit. Runs of one binary on one build agree; builds differ.
+
+  Found 2026-11-30 (`MATRIX_TRACE`, `swing_chain.sh`: the settled index of 1M rows built
+  eight times, a keyword in the tenth of the rows at the top of the order, page of 1000):
+  1292 to 8000 postings, 0.12 to 0.57 ms, and all of it in one segment, the one the page is
+  read from. The first stretch of a pass is what the page needs at the segment's density of
+  matches, divided among the runs whose rows lie among those of the run with the highest
+  key; and of its stretch a run offers two pages' worth of matches at most. Where that run
+  is a short one at the very top, no other lies among its rows, the stretch is not divided,
+  and each of the four or five runs just under it reads the whole of it, up to its two
+  pages: 8000 postings, four runs of 2000. Where the top run is one of the four, each reads
+  a quarter: 1292. With few matches in the segment it is read whole: 4141. Which of these a
+  build ends with depends on where the repair's parts and the merges fell, which follows
+  the timing of the ticks. So a cell costs between a page and twice a page for each run the
+  page is read from, by the layout, and a comparison between builds decides nothing inside
+  that; the same index with a mechanism off and on by turns (`MATRIX_WHOLE`, `MATRIX_AB`)
+  does. What would narrow it: the matches a run offers divided among the runs a pass reads,
+  as the stretch is, and the runs counted that the pass does read rather than the ones among
+  the top run's rows. Not tried.
