@@ -240,4 +240,16 @@ beside the searches of other indexes" in `stage-2-ordering.md` for what is done.
   layout, and a comparison between builds decides nothing inside that; the same index with
   a mechanism off and on by turns (`MATRIX_WHOLE`, `MATRIX_AB`) does. What would narrow it:
   the matches a run may offer divided among the runs a pass reads, as the stretch is, so
-  that a pass offers two pages in all. Not tried.
+  that a pass offers two pages in all.
+
+  Tried 2026-11-30 and not taken (`split_chain.sh`, `split2_chain.sh`: the matrix of 75
+  cells with the division off and on by turns over one index of 2M rows, in four states;
+  the change is kept as `/home/szymon/sct-results/tools/split_take.patch`). With a run's
+  share no less than 8 matches: the cells it was meant for 15-19% faster with half the
+  postings, a frequent keyword on rows in no order twice as fast, but a page of 20 over
+  many overlapping runs 3.3 times slower with twelve times the postings, since a run cut
+  short keeps keys the page still needs and costs another pass. With a share no less than
+  a page: those losses gone, the cells it was meant for 13-17% faster, and others worse, a
+  verified suffix read upwards on a settled index 5.7 times slower (7390 postings for 48).
+  Over all cells the time was the same either way, 0.98-1.03, in every state. A cell's
+  cost between builds stays within a page and two pages a run.
