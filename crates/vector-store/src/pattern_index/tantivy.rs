@@ -2583,6 +2583,50 @@ const OFF_LOCK_CHUNKS: u32 = 128;
 /// was received, handed to the pool, started on a worker and finished there.
 #[cfg(test)]
 static LIKE_TRACE: Mutex<Option<Vec<[Instant; 4]>>> = Mutex::new(None);
+/// With `LIKE_TRACE`, the searches that ran 20 ms or more on their worker, with what the
+/// kernel says of the thread meanwhile: see `thread_account`.
+#[cfg(test)]
+static LIKE_SLOW: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
+
+/// What the kernel has accounted to this thread: nanoseconds on a CPU, nanoseconds waiting
+/// for one, minor and major page faults, context switches it asked for and ones it did not,
+/// and clock ticks in user and in kernel mode.
+#[cfg(test)]
+fn thread_account() -> [u64; 8] {
+    let read = |name: &str| std::fs::read_to_string(format!("/proc/thread-self/{name}"));
+    let mut account = [0u64; 8];
+    if let Ok(schedstat) = read("schedstat") {
+        for (at, value) in schedstat.split_whitespace().take(2).enumerate() {
+            account[at] = value.parse().unwrap_or(0);
+        }
+    }
+    if let Ok(stat) = read("stat")
+        && let Some((_, rest)) = stat.rsplit_once(')')
+    {
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let field = |at: usize| fields.get(at).and_then(|v| v.parse().ok()).unwrap_or(0);
+        account[2] = field(7);
+        account[3] = field(9);
+        account[6] = field(11);
+        account[7] = field(12);
+    }
+    if let Ok(status) = read("status") {
+        for line in status.lines() {
+            let value = || {
+                line.rsplit(char::is_whitespace)
+                    .next()
+                    .and_then(|v| v.parse().ok())
+            };
+            if line.starts_with("voluntary_ctxt_switches") {
+                account[4] = value().unwrap_or(0);
+            } else if line.starts_with("nonvoluntary_ctxt_switches") {
+                account[5] = value().unwrap_or(0);
+            }
+        }
+    }
+    account
+}
+
 /// Where a repair step is, for a benchmark test that watches one stall: see `repair_phase`.
 #[cfg(test)]
 static REPAIR_PHASE: AtomicU32 = AtomicU32::new(0);
@@ -3890,6 +3934,12 @@ pub(crate) fn new(
                             worker
                                 .spawn_blocking(move || {
                                     #[cfg(test)]
+                                    let account = LIKE_TRACE
+                                        .lock()
+                                        .unwrap()
+                                        .is_some()
+                                        .then(thread_account);
+                                    #[cfg(test)]
                                     let started = Instant::now();
                                     let result = handle_like(
                                         &state,
@@ -3904,6 +3954,28 @@ pub(crate) fn new(
                                     if let Some(trace) = LIKE_TRACE.lock().unwrap().as_mut() {
                                         let sent = sent_at.lock().unwrap().unwrap_or(started);
                                         trace.push([received, sent, started, Instant::now()]);
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(before) = account
+                                        && started.elapsed() >= Duration::from_millis(20)
+                                    {
+                                        let after = thread_account();
+                                        let d = |at: usize| after[at] - before[at];
+                                        LIKE_SLOW.lock().unwrap().push((
+                                            started,
+                                            format!(
+                                                "ran {:.1} ms: on a CPU {:.1} ms, waiting for one {:.1} ms, faults {} minor {} major, switches {} asked {} not, ticks {} user {} kernel",
+                                                started.elapsed().as_secs_f64() * 1e3,
+                                                d(0) as f64 / 1e6,
+                                                d(1) as f64 / 1e6,
+                                                d(2),
+                                                d(3),
+                                                d(4),
+                                                d(5),
+                                                d(6),
+                                                d(7),
+                                            ),
+                                        ));
                                     }
                                     _ = tx.send(result);
                                 })
@@ -8371,12 +8443,41 @@ mod tests {
         }
         settled(&served, 3600, |stats| stats.overlap.fresh_rows == 0).await;
 
+        // The order the builds' rows are sent in, made before any search is timed: sorting
+        // a million ids on the runtime's threads as the builds began kept every task of it
+        // waiting 135 ms, and a search's answer with them.
+        // BUILD_SHUFFLE=scan: the rows in the order of their tokens, as a scan of the table
+        // brings them, which for a scattered index is no order at all; random: in an order
+        // drawn at random; else in a few sorted sweeps, interleaved.
+        let build_order: Arc<Vec<u64>> = Arc::new({
+            let shuffle = std::env::var("BUILD_SHUFFLE").unwrap_or_default();
+            let mut order: Vec<u64> = shuffled(build_rows).collect();
+            if shuffle == "random" {
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+                for i in (1..order.len()).rev() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    order.swap(i, (seed % (i as u64 + 1)) as usize);
+                }
+            }
+            if shuffle == "scan" {
+                order.sort_by_cached_key(|&id| partition_place(id, crate::PartitionOrder::Token));
+            }
+            order
+        });
         // 0: warm-up, 1: the searches alone, 2: beside the build, 3: beside the repairs, 4: done.
         let phase = Arc::new(AtomicU32::new(0));
         let times = Arc::new(Mutex::new([Vec::<u32>::new(), Vec::new(), Vec::new()]));
         // BUILD_TRACE: the searches beside the build that took 5 ms or more, and the pool's
         // tasks that waited or ran 2 ms or more, by the time they started.
         let tracing = std::env::var("BUILD_TRACE").is_ok();
+        // BUILD_TRACE=alone: from the searches alone on, for BUILD_ALONE_SECS (10), and with
+        // two canaries, a thread and a task of the runtime that sleep 1 ms over and over and
+        // note when they wake 5 ms late or more: a search that took long while the thread
+        // slept on was kept waiting by the machine, not by anything here.
+        let trace_alone = std::env::var("BUILD_TRACE").is_ok_and(|trace| trace == "alone");
+        let late = Arc::new(Mutex::new(Vec::<(Instant, Duration, &str)>::new()));
         let slow = Arc::new(Mutex::new(Vec::<(Instant, Duration)>::new()));
         let mut tasks = Vec::new();
         for _ in 0..searchers {
@@ -8394,7 +8495,7 @@ mod tests {
                     if (1..=3).contains(&at) {
                         times.lock().unwrap()[at as usize - 1].push(took);
                     }
-                    if at == 2 && took >= 5000 {
+                    if (at == 2 || (at == 1 && trace_alone)) && took >= 5000 {
                         slow.lock().unwrap().push((clock, clock.elapsed()));
                     }
                     if !think.is_zero() {
@@ -8449,8 +8550,37 @@ mod tests {
             println!("BUILD cores {label}: {}", cores.join(", "));
         };
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let trace_from = Instant::now();
+        if trace_alone {
+            *worker::TRACE.lock().unwrap() = Some(Vec::new());
+            *LIKE_TRACE.lock().unwrap() = Some(Vec::new());
+            let nap = Duration::from_millis(1);
+            let (phase_of, late_of) = (phase.clone(), late.clone());
+            std::thread::spawn(move || {
+                while phase_of.load(Relaxed) != 4 {
+                    let clock = Instant::now();
+                    std::thread::sleep(nap);
+                    let over = clock.elapsed().saturating_sub(nap);
+                    if over >= Duration::from_millis(5) {
+                        late_of.lock().unwrap().push((clock, over, "thread"));
+                    }
+                }
+            });
+            let (phase_of, late_of) = (phase.clone(), late.clone());
+            tokio::spawn(async move {
+                while phase_of.load(Relaxed) != 4 {
+                    let clock = Instant::now();
+                    tokio::time::sleep(nap).await;
+                    // The runtime's timer wakes to the millisecond: 2 ms is on time.
+                    let over = clock.elapsed().saturating_sub(2 * nap);
+                    if over >= Duration::from_millis(5) {
+                        late_of.lock().unwrap().push((clock, over, "runtime"));
+                    }
+                }
+            });
+        }
         phase.store(1, Relaxed);
-        let alone = Duration::from_secs(10);
+        let alone = Duration::from_secs(env("BUILD_ALONE_SECS", 10));
         let before = reading();
         tokio::time::sleep(alone).await;
         spent("alone", &before, &reading(), alone);
@@ -8458,7 +8588,7 @@ mod tests {
         phase.store(2, Relaxed);
         let before = reading();
         let started = Instant::now();
-        if tracing {
+        if tracing && !trace_alone {
             *worker::TRACE.lock().unwrap() = Some(Vec::new());
             *LIKE_TRACE.lock().unwrap() = Some(Vec::new());
         }
@@ -8524,28 +8654,9 @@ mod tests {
             .iter()
             .map(|built| {
                 let built = built.clone();
-                // BUILD_SHUFFLE=scan: the rows in the order of their tokens, as a scan of the
-                // table brings them, which for a scattered index is no order at all; random: in
-                // an order drawn at random; else in a few sorted sweeps, interleaved.
-                let shuffle = std::env::var("BUILD_SHUFFLE").unwrap_or_default();
-                let random = shuffle == "random";
+                let order = build_order.clone();
                 tokio::spawn(async move {
-                    let mut order: Vec<u64> = shuffled(build_rows).collect();
-                    if random {
-                        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-                        for i in (1..order.len()).rev() {
-                            seed ^= seed << 13;
-                            seed ^= seed >> 7;
-                            seed ^= seed << 17;
-                            order.swap(i, (seed % (i as u64 + 1)) as usize);
-                        }
-                    }
-                    if shuffle == "scan" {
-                        order.sort_by_cached_key(|&id| {
-                            partition_place(id, crate::PartitionOrder::Token)
-                        });
-                    }
-                    for primary in order {
+                    for &primary in order.iter() {
                         let (tx, _rx) = mpsc::channel(1);
                         built
                             .add_document(
@@ -8615,7 +8726,8 @@ mod tests {
             spent("beside the repairs", &before, &reading(), repaired);
         }
         if let Some(trace) = worker::TRACE.lock().unwrap().take() {
-            let ms = |at: Instant| at.saturating_duration_since(started).as_secs_f64() * 1e3;
+            let from = if trace_alone { trace_from } else { started };
+            let ms = |at: Instant| at.saturating_duration_since(from).as_secs_f64() * 1e3;
             let likes = LIKE_TRACE.lock().unwrap().take().unwrap_or_default();
             let mut lines: Vec<(f64, String)> = trace
                 .iter()
@@ -8655,6 +8767,20 @@ mod tests {
                     (
                         ms(*at),
                         format!("search took {:.1} ms{stages}", took.as_secs_f64() * 1e3),
+                    )
+                }))
+                .chain(
+                    std::mem::take(&mut *LIKE_SLOW.lock().unwrap())
+                        .into_iter()
+                        .map(|(at, line)| (ms(at), format!("slow search {line}"))),
+                )
+                .chain(late.lock().unwrap().iter().map(|(at, over, what)| {
+                    (
+                        ms(*at),
+                        format!(
+                            "canary {what} woke {:.1} ms late",
+                            over.as_secs_f64() * 1e3
+                        ),
                     )
                 }))
                 .collect();
