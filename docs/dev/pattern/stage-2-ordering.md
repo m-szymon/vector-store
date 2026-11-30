@@ -1245,6 +1245,34 @@ and the builds 2 s longer in 27. The helper is up to 30 ms late for each thread,
 writer starts new ones after every commit, so this is short of what setting the priority
 where the threads start would give.
 
+**A build's indexing threads at a lower priority (2026-11-30).** In the code now, for the
+indexing threads of an index being built and nothing else. A commit ends the writer's
+indexing threads and starts new ones, and a thread takes the priority of the one that
+starts it; so the commit of an index whose last change was a row of a full scan runs from a
+thread of its own, lowered by ten levels of `nice` first (`Writer::commit_writer`; an
+unprivileged thread cannot raise itself back, hence the thread). The threads that compress
+the stored values are started by the indexing threads and follow them. One commit after the
+build's last row the index has threads of the usual priority again. Left as they were: the
+threads of an index taking live writes, which under searches that fill the CPUs would be
+left a twentieth of them and the index would fall behind its table; and the merges'
+threads, which live as long as the writer and could not be given back.
+
+Four builds beside the searches of a fifth index, 4 CPUs, six runs each way by turns
+(`nice_chain.sh`, `BUILD_PRIORITY=same` for the old way):
+
+| a build's indexing threads | p90 | p99 | builds searchable in |
+| --- | --- | --- | --- |
+| as the others | 1.83-2.00 ms | 7.0-8.6 ms | 24.2-25.4 s |
+| lowered | 1.66-1.82 ms | 4.7-5.3 ms | 24.4-25.5 s |
+
+One build beside 16 searchers that fill the CPUs, two runs each way: 8327-8883 q/s and a
+p99 of 4.3-4.7 ms against 8772-8856 and 4.2-4.3; the build 41-43 s against 42 s. The
+build's rows are already kept to a tenth there by their class, so the priority adds little.
+A build of 10M rows alone, held by stretch, one run each way: searchable in 78.8 s against
+86.8 s lowered. Earlier pairs of that run differed by as much with no change between them
+(80 and 91 s), so this may be the machine; if it is the change, it is the benchmark's own
+threads, which generate the rows, taking the CPUs from the lowered ones.
+
 **On upstream's batched changes (2026-11-30).** Upstream reworked how changes reach a
 Tantivy index (#698): a queue for each index, and a task that takes what waits in it and
 applies it as one job of the pool, where each change was a job of its own. The series sat

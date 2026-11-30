@@ -57,6 +57,7 @@ httpapi = { path = "crates/httpapi" }
 httpclient = { path = "crates/httpclient" }
 human-duration = { path = "crates/human-duration" }
 itertools = "0.14.0"
+libc = "0.2"
 jiff = { version = "0.2.38", default-features = false, features = ["std"] }
 linkme = "0.3.36"
 macros = { path = "crates/macros" }

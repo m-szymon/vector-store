@@ -8491,6 +8491,11 @@ mod tests {
             std::env::var("BUILD_RELOAD").is_ok_and(|reload| reload == "indexing"),
             Relaxed,
         );
+        // BUILD_PRIORITY=same: the builds' indexing threads at the priority of the others.
+        crate::tantivy::BUILD_PRIORITY_SAME.store(
+            std::env::var("BUILD_PRIORITY").is_ok_and(|priority| priority == "same"),
+            Relaxed,
+        );
         crate::tantivy::TICK_COMMIT_INDEXING.store(
             std::env::var("BUILD_TICK").is_ok_and(|tick| tick == "indexing"),
             Relaxed,

@@ -334,6 +334,7 @@ struct Hold {
     held: Vec<Option<(CommitKey, TantivyDocument)>>,
     held_at: HashMap<PrimaryId, Vec<usize>>,
     stretches: Option<Stretches>,
+    building: bool,
 }
 
 pub(crate) struct Writer {
@@ -356,6 +357,9 @@ pub(crate) struct Writer {
     held_at: HashMap<PrimaryId, Vec<usize>>,
     /// The rows of a build held by stretch of the order, once one has come.
     stretches: Option<Stretches>,
+    /// Whether the last change taken was of a row of a full scan: the index is being built,
+    /// and its commits start their indexing threads at a lower priority (`commit_writer`).
+    building: bool,
 }
 
 impl Writer {
@@ -408,6 +412,7 @@ impl Writer {
             held: hold.held,
             held_at: hold.held_at,
             stretches: hold.stretches,
+            building: hold.building,
         })
     }
 
@@ -416,6 +421,7 @@ impl Writer {
         self.held = hold.held;
         self.held_at = hold.held_at;
         self.stretches = hold.stretches;
+        self.building = hold.building;
     }
 
     /// Ends the writer: what the index holds on for the next one, Tantivy's writer, whose
@@ -427,6 +433,7 @@ impl Writer {
                 held: self.held,
                 held_at: self.held_at,
                 stretches: self.stretches,
+                building: self.building,
             },
             self.permit,
         )
@@ -457,6 +464,7 @@ impl Writer {
         // A row of a build is held by stretch of the order, or, where the build's size is not
         // to be had, written as the other rows are: see `Stretches`.
         let mut doc = doc;
+        self.building = in_progress.is_fullscan();
         if let (Some(_), Some(build)) = (&key, build) {
             if self.stretches.is_none() {
                 let placed = self.writer.index().schema().get_field(build.placed)?;
@@ -499,6 +507,7 @@ impl Writer {
         term: tantivy::Term,
         in_progress: AsyncInProgress,
     ) -> usize {
+        self.building = in_progress.is_fullscan();
         // A delete reaches the documents written before it, and the held ones are written
         // after: the row's are dropped here instead.
         for at in self.held_at.remove(&primary_id).unwrap_or_default() {
@@ -614,7 +623,7 @@ impl Writer {
             self.write_held();
             while self.stretches.as_ref().is_some_and(|held| held.rows > 0) {
                 self.write_stretch(true);
-                self.writer.commit()?;
+                self.commit_writer()?;
             }
         }
         self.commit()
@@ -625,10 +634,10 @@ impl Writer {
     fn commit(&mut self) -> tantivy::Result<(Opstamp, Vec<AsyncInProgress>)> {
         self.write_held();
         // A stretch a commit: two written in one would share the threads' segments.
-        let mut opstamp = self.writer.commit()?;
+        let mut opstamp = self.commit_writer()?;
         while self.stretches.as_ref().is_some_and(Stretches::is_full) {
             self.write_stretch(false);
-            opstamp = self.writer.commit()?;
+            opstamp = self.commit_writer()?;
         }
         if let Some(stretches) = &mut self.stretches {
             stretches.since_commit = 0;
@@ -637,6 +646,38 @@ impl Writer {
             opstamp,
             mem::take(&mut self.uncommitted_docs_in_progress_guards),
         ))
+    }
+
+    /// Tantivy's commit. For an index being built, from a thread of a lower priority.
+    ///
+    /// A commit ends the writer's indexing threads and starts new ones, which take the priority
+    /// of the thread that starts them, as do the threads they start to compress the stored
+    /// values. They are outside the pool and its classes: with four indexes built at once on
+    /// four cores they stood beside the search workers as equals, and a search waited for a
+    /// CPU behind them (p99 6.9-8.7 ms; 5.0-5.6 ms with them lowered from outside the
+    /// process). The threads last until the next commit, so an index whose build has ended
+    /// has its own again one commit later. An unprivileged thread cannot raise its priority
+    /// back, hence the thread of its own; it is the commit's caller that waits for it.
+    fn commit_writer(&mut self) -> tantivy::Result<Opstamp> {
+        #[cfg(test)]
+        let lower = self.building && !BUILD_PRIORITY_SAME.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let lower = self.building;
+        if !lower {
+            return self.writer.commit();
+        }
+        let writer = &mut self.writer;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("build-commit".to_string())
+                .spawn_scoped(scope, || {
+                    lower_thread_priority();
+                    writer.commit()
+                })
+                .map_err(tantivy::TantivyError::from)?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     fn uncommitted_docs(&self) -> usize {
@@ -1419,9 +1460,37 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
     }
 }
 
+/// How much lower than the process the indexing threads of an index being built run, in
+/// levels of `nice`: a level is a factor of 1.25 in the share of a contended CPU, ten of them
+/// about a tenth of a search worker's.
+const BUILD_NICE_LEVELS: libc::c_int = 10;
+
+/// Lowers the priority of the calling thread, and so of the threads it starts, by
+/// `BUILD_NICE_LEVELS`. On Linux a thread has its own `nice`, set through the call that
+/// elsewhere sets a process's; where it is not Linux, nothing is done.
+fn lower_thread_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: both calls take plain integers; 0 names the calling thread.
+    unsafe {
+        // -1 is also a valid priority, so the error is told by errno, cleared first.
+        *libc::__errno_location() = 0;
+        let own = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if own == -1 && *libc::__errno_location() != 0 {
+            return;
+        }
+        libc::setpriority(libc::PRIO_PROCESS, 0, (own + BUILD_NICE_LEVELS).min(19));
+    }
+}
+
 /// A benchmark test's switch: the tick's commit of an index being built as indexing.
 #[cfg(test)]
 pub(crate) static TICK_COMMIT_INDEXING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A benchmark test's switch: the indexing threads of an index being built at the priority of
+/// the others.
+#[cfg(test)]
+pub(crate) static BUILD_PRIORITY_SAME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// A benchmark test's switch: the reloads of an index being built as indexing.
@@ -2220,6 +2289,84 @@ mod tests {
             .flat_map(|&token| [token; 100])
             .collect();
         assert_eq!(estimate_rows(&mut read), None);
+    }
+
+    /// The nice value of each thread of the process whose name starts with `name`, by its id.
+    #[cfg(target_os = "linux")]
+    fn nice_of_threads(name: &str) -> HashMap<String, i64> {
+        let mut found = HashMap::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+            if !comm.starts_with(name) {
+                continue;
+            }
+            // The fields after the name, which may hold spaces: nice is the 19th of the line.
+            let stat = std::fs::read_to_string(task.path().join("stat")).unwrap_or_default();
+            let Some(nice) = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split(' ').nth(16)?.parse().ok())
+            else {
+                continue;
+            };
+            found.insert(task.file_name().to_string_lossy().into_owned(), nice);
+        }
+        found
+    }
+
+    /// The commit of an index being built starts the writer's indexing threads at a lower
+    /// priority, and the first commit after a change that is not a build's gives the index
+    /// threads of the usual one again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_indexing_threads_of_an_index_being_built_have_a_lower_priority() {
+        // SAFETY: plain integers; 0 names the calling thread.
+        let own = i64::from(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) });
+        let lowered = (own + i64::from(BUILD_NICE_LEVELS)).min(19);
+        if lowered == own {
+            return;
+        }
+        let mut schema = Schema::builder();
+        schema.add_u64_field("primary_id", INDEXED | STORED | FAST);
+        schema.add_text_field("text", TEXT | STORED);
+        let index = Arc::new(
+            Index::new(
+                schema.build(),
+                "default",
+                TextAnalyzer::from(SimpleTokenizer::default()),
+                &make_index_key(),
+                crate::worker::new(),
+            )
+            .unwrap(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut writer = borrow(&index);
+        let threads = writer.threads;
+        // Other tests of the process have such threads too: only the ones a commit here
+        // started are looked at.
+        let fresh = |before: &HashMap<String, i64>, nice: i64| {
+            nice_of_threads("thrd-tantivy-in")
+                .into_iter()
+                .filter(|(id, of)| !before.contains_key(id) && *of == nice)
+                .count()
+        };
+
+        let before = nice_of_threads("thrd-tantivy-in");
+        let doc = create_doc(&index.schema, 1.into(), "row");
+        let guard = AsyncInProgress::fullscan(tx.clone());
+        writer
+            .add_document(1.into(), None, doc, guard, None)
+            .unwrap();
+        writer.commit().unwrap();
+        assert!(fresh(&before, lowered) >= threads);
+
+        let before = nice_of_threads("thrd-tantivy-in");
+        let doc = create_doc(&index.schema, 2.into(), "row");
+        let guard = AsyncInProgress::none();
+        writer
+            .add_document(2.into(), None, doc, guard, None)
+            .unwrap();
+        writer.commit().unwrap();
+        assert!(fresh(&before, own) >= threads);
     }
 
     /// The rows of a build, which come in no order, are held and written a stretch of the
