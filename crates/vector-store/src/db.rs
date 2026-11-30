@@ -20,6 +20,7 @@ use crate::DbUnsupportedIndex;
 use crate::Dimensions;
 use crate::ExpansionAdd;
 use crate::ExpansionSearch;
+use crate::GramPositions;
 use crate::IndexMetadata;
 use crate::IndexName;
 use crate::IndexOptionsFts;
@@ -639,6 +640,7 @@ fn pattern_index_options(options: &BTreeMap<String, String>) -> IndexOptionsPatt
         RewriteWideSegments::from(segment_max_docs.as_ref().is_some())
     };
     let rarest_grams: RarestGrams = parse_index_option(options, "rarest_grams");
+    let positions: GramPositions = parse_index_option(options, "positions");
     let partition_order: PartitionOrder = parse_index_option(options, "partition_order");
     IndexOptionsPattern {
         min_gram,
@@ -649,6 +651,7 @@ fn pattern_index_options(options: &BTreeMap<String, String>) -> IndexOptionsPatt
         segment_max_docs,
         rewrite_wide_segments,
         rarest_grams,
+        positions,
     }
     .validated()
 }
@@ -1784,6 +1787,10 @@ pub(crate) mod tests {
         );
         let all = options(&[("rarest_grams", "0")]);
         assert_eq!(*all.rarest_grams.as_ref(), None);
+
+        // The places of the grams are kept only when asked for.
+        assert!(!*ordered.positions.as_ref());
+        assert!(*options(&[("positions", "true")]).positions.as_ref());
     }
 
     #[test]
