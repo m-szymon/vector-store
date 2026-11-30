@@ -1242,6 +1242,34 @@ and the builds 2 s longer in 27. The helper is up to 30 ms late for each thread,
 writer starts new ones after every commit, so this is short of what setting the priority
 where the threads start would give.
 
+**On upstream's batched changes (2026-11-30).** Upstream reworked how changes reach a
+Tantivy index (#698): a queue for each index, and a task that takes what waits in it and
+applies it as one job of the pool, where each change was a job of its own. The series sits
+on it: first as a merge, and as commits on upstream since 2026-12-03. The two fit one on top
+of the other. The queue and the batching are upstream's. A batch is cut
+into runs of one kind, the rows of a full scan or live writes, a job each in its class; the
+job builds the documents and leaves the changes for whoever has the writer, as before; and
+the writer is as it was.
+
+One thing came with the batching. The queue waits for a batch's job before it takes more,
+and that job, applying the changes, now and then committed, for tens of milliseconds: the
+queue full, the index's actor waiting on it, and the searches of that index behind the
+actor. Under a steady stream of writes with 8 searchers their p99 was 35 ms for 17-20. So
+the job the queue waits for only builds the documents and queues the changes, and a second
+one, not waited for, applies them. Old path against merged, by turns on 4 CPUs
+(`merged2_chain.sh`):
+
+| | before | merged |
+| --- | --- | --- |
+| 3M rows written beside 8 searchers: search p99, rows sent in | 19.8-20.2 ms, 63-66 s | 17.0-17.4 ms, 53-54 s |
+| four builds beside searches: p99, searches of 30 ms or more | 6.5-7.8 ms, 1 and 1 | 8.2-9.3 ms, 12 and 1 |
+| the same: builds searchable in | 26.4-26.5 s | 24.5-25.5 s |
+| 10M rows built by stretch: searchable in, settled after | 91 s, 14.6 s | 80 s, 14.7 s |
+
+Two runs each, one of the last, on a machine other work was using: the searches beside
+four builds are to be measured again. A live write of an index now waits behind the rows of
+a full scan queued for that index before it, the queue being one and applied in order.
+
 **A writer with half as many threads as there are workers (2026-11-26).** A writer indexes
 with threads of its own, outside the pool, and every index has one: with as many as workers,
 four builds on four cores had sixteen. Measured on 4 CPUs, twice each (`small_chain.sh`),
