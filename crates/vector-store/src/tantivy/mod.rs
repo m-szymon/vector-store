@@ -902,6 +902,15 @@ impl<E> Index<E> {
 
     /// As `change`, for the changes of one batch, in their order.
     fn change_all(&self, batch: Vec<Change>) {
+        if !self.queue_all(batch) {
+            self.apply_changes_waiting();
+        }
+    }
+
+    /// Puts the changes of one batch in the queue, in their order, for `apply_changes_waiting`
+    /// to apply. With `CHANGES_WAITING_MAX` waiting it waits for the writer, whose holder has
+    /// applied them by then, and returns true.
+    fn queue_all(&self, batch: Vec<Change>) -> bool {
         let full = {
             let mut changes = self.changes.lock().unwrap();
             changes.extend(batch);
@@ -912,9 +921,8 @@ impl<E> Index<E> {
             let writer = self.lock_writer();
             self.writes_waiting.fetch_sub(1, Ordering::Relaxed);
             drop(writer);
-        } else {
-            self.apply_changes_waiting();
         }
+        full
     }
 
     /// Applies the changes in the queue if the writer is free; if it is held, its holder does.
@@ -1077,9 +1085,9 @@ impl<E> Mutation<E> {
     }
 }
 
-/// Applies `mutations` to the index, in order: their documents are built here, on the worker,
-/// and the changes handed to whoever has the writer (`Index::change_all`).
-fn apply<E>(index: &Index<E>, mutations: Vec<Mutation<E>>, commit_threshold: usize) {
+/// Queues `mutations` for the index's writer, in order: their documents are built here, on
+/// the worker, and the changes left for whoever has the writer (`Index::queue_all`).
+fn queue<E>(index: &Index<E>, mutations: Vec<Mutation<E>>, commit_threshold: usize) {
     let changes = mutations
         .into_iter()
         .map(|mutation| match mutation {
@@ -1107,7 +1115,7 @@ fn apply<E>(index: &Index<E>, mutations: Vec<Mutation<E>>, commit_threshold: usi
             },
         })
         .collect();
-    index.change_all(changes);
+    index.queue_all(changes);
 }
 
 /// Spawns the task that applies the changes of the index. The changes waiting in the queue
@@ -1117,8 +1125,14 @@ fn apply<E>(index: &Index<E>, mutations: Vec<Mutation<E>>, commit_threshold: usi
 /// A batch is cut into runs of one kind, a job each: the rows of a full scan build an index
 /// nobody searches yet, and their job waits for the searches and the live writes of the other
 /// indexes (`WorkerExt::spawn_write_blocking`); the changes read from CDC are live writes.
-/// One job of an index runs at a time, so its changes are applied in the order they came, and
-/// a live write waits behind the full scan's rows queued before it.
+/// One such job of an index runs at a time, so its changes are queued in the order they
+/// came, and a live write waits behind the full scan's rows queued before it.
+///
+/// The job only builds the documents and queues the changes for the writer; a second one,
+/// which this task does not wait for, applies the queue (`Index::apply_changes_waiting`).
+/// Applying may commit, for tens of milliseconds, and the actor of the index waits on this
+/// queue with its searches behind it: with the commit in the job this task waits for, the
+/// searches of an index under a steady stream of writes had a p99 of 35 ms for 17-20.
 fn spawn_mutations<E: Send + Sync + 'static>(
     index: Arc<Index<E>>,
     worker: async_channel::Sender<Worker>,
@@ -1139,14 +1153,18 @@ fn spawn_mutations<E: Send + Sync + 'static>(
                     run.push(next);
                 }
                 let (done_tx, done_rx) = oneshot::channel();
-                let index = Arc::clone(&index);
+                let queued = Arc::clone(&index);
                 worker
                     .spawn_write_blocking(background, move || {
-                        apply(&index, run, commit_threshold);
+                        queue(&queued, run, commit_threshold);
                         _ = done_tx.send(());
                     })
                     .await;
                 _ = done_rx.await;
+                let queued = Arc::clone(&index);
+                worker
+                    .spawn_write_blocking(background, move || queued.apply_changes_waiting())
+                    .await;
             }
         }
     });
