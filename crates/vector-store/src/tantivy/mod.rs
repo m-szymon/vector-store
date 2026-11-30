@@ -1530,6 +1530,49 @@ mod tests {
         assert_eq!(searcher.num_docs(), 2);
     }
 
+    /// The reload of an index whose last write was a row of a full scan is a background task
+    /// of the pool, and of any other index an indexing one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reload_of_an_index_being_built_is_background_work() {
+        use crate::worker::STATS;
+        use crate::worker::TaskClass;
+        let mut schema = Schema::builder();
+        schema.add_u64_field("primary_id", INDEXED | STORED | FAST);
+        schema.add_text_field("text", TEXT | STORED);
+        let index = Index::new(
+            schema.build(),
+            "default",
+            TextAnalyzer::from(SimpleTokenizer::default()),
+            &make_index_key(),
+            crate::worker::new(),
+        )
+        .unwrap();
+        // The pool's counters are the process's, and other tests' tasks count too: each
+        // class is looked at for what it gained at least.
+        let tasks = |class: TaskClass| {
+            STATS
+                .snapshot()
+                .iter()
+                .find(|stats| stats.0 == class)
+                .map_or(0, |stats| stats.1)
+        };
+        for (building, class) in [(true, TaskClass::Background), (false, TaskClass::Indexing)] {
+            index.reader.set_building(building);
+            let before = tasks(class);
+            for _ in 0..3 {
+                index.reader.inner.reload_on_worker().await;
+            }
+            // A task is counted as its worker ends it, just after the reload has answered.
+            for _ in 0..200 {
+                if tasks(class) >= before + 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(tasks(class) >= before + 3, "{class:?}");
+        }
+    }
+
     fn random(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;
         *seed ^= *seed >> 7;
