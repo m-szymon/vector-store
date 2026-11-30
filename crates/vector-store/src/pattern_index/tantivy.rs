@@ -2644,6 +2644,11 @@ static VERIFIED_KEYS: Mutex<Vec<u128>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static VERIFIED_UNDER_THE_PAGE: AtomicU64 = AtomicU64::new(0);
 
+/// MATRIX_TRACE, a benchmark test's probe: the next ordered walk prints what each segment it
+/// opened cost it.
+#[cfg(test)]
+static WALK_TRACE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Rounds after the first that ordered walks made, for a test.
 #[cfg(test)]
 static WALK_ROUNDS: AtomicU64 = AtomicU64::new(0);
@@ -3439,6 +3444,8 @@ fn collect_matches_ordered(
     // round reads at the cut and under it, with four times the allowance. Segments that do
     // not overlap never stop so, nor a keyword whose candidates mostly match.
     let mut allowance = (DEFER_PAGES * limit).max(DEFER_READS) as u64;
+    #[cfg(test)]
+    let tracing = WALK_TRACE_NEXT.swap(false, Relaxed);
     let mut round = window.clone();
     let mut first_round = true;
     loop {
@@ -3535,6 +3542,8 @@ fn collect_matches_ordered(
                 !walk_off(FORCE_WHOLE_READ)
                     && (walk_off(OFF_WHOLE_READ) || matches_bound as usize > whole_read(runs))
             });
+            #[cfg(test)]
+            let runs_read = runs.is_some();
             let left = match runs {
                 Some(runs) => {
                     let whole_read = whole_read(&runs);
@@ -3566,6 +3575,22 @@ fn collect_matches_ordered(
                     walk.verify(&mut page, &mut tally, &mut candidates, budget, 0)?
                 }
             };
+            #[cfg(test)]
+            if tracing {
+                let passes = WALK_PROBE[0].load(Relaxed);
+                println!(
+                    "WALKSEG {} rows, keys {:x}..{:x}, {} runs ({} read together), bound {matches_bound}: postings {} values {} probes {passes}, page {} of {limit}{}",
+                    segment.max_doc(),
+                    columns.layout_min >> 64,
+                    columns.layout_max >> 64,
+                    columns.runs.as_ref().map_or(0, |runs| runs.runs.len()),
+                    columns.runs.as_ref().map_or(0, |runs| runs.overlap()),
+                    tally.postings_scanned - walk.before.0,
+                    tally.store_reads,
+                    page.entries.len(),
+                    if runs_read { "" } else { ", read whole" },
+                );
+            }
             if let Some(left) = left {
                 if walk.deferred {
                     deferred = true;
@@ -7808,6 +7833,10 @@ mod tests {
                 let before = sender.stats(make_index_key()).await.unwrap().walk;
                 let whole_before = SEGMENTS_READ_WHOLE.load(Relaxed);
                 WASTE_PROBE.store(std::env::var("MATRIX_WASTE").is_ok(), Relaxed);
+                if std::env::var("MATRIX_TRACE").is_ok() {
+                    println!("WALK of {label}|{shape}|{limit_n}");
+                    WALK_TRACE_NEXT.store(true, Relaxed);
+                }
                 let under_before = VERIFIED_UNDER_THE_PAGE.load(Relaxed);
                 let clock = Instant::now();
                 let mut searches = 0u32;
