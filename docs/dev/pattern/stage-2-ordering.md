@@ -1215,6 +1215,33 @@ builds began):
 One build alone: p99 2.8 ms either way. The longest search of a run is not explained by
 this: 23-186 ms the new way, 36-136 ms the old, and 137 ms once before any build began.
 
+**The long searches beside builds are threads without a CPU (2026-11-30).** The longest
+search of a run was not explained: 23-186 ms. Traced (`BUILD_TRACE=alone`: each search's
+stages, the pool's tasks, and two canaries, a thread and a task of the runtime that sleep
+1 ms over and over and note when they wake late), two things came apart.
+
+The ones of 130 ms and more were the benchmark's. As the builds began it sorted a million ids
+on the runtime's threads, and every task of the runtime waited 135 ms, in every run; a search
+caught there had run for 0.6 ms and waited 138 ms for its answer to be taken. The ids are now
+put in order before any search is timed, and in sixteen runs of four builds no search took
+over 72 ms.
+
+The ones of 20 ms and more that are left, 48 in those runs, by what the kernel accounts to
+their thread while they ran (`/proc/thread-self/schedstat`, `stat`, `status`): 0.3-2 ms on a
+CPU, which is what a search costs; no page fault in any; and the rest either waiting for a
+CPU, 17-66 ms, or, in ten of them, asleep on something for 10-27 ms with no wait to speak
+of, most likely a short lock whose holder was waiting for a CPU. Four CPUs hold the pool's
+four workers, the eight threads the four writers index with, and the merges' threads, all at
+one priority.
+
+A trial from outside the process, with no change to it (`renice_chain.sh`: a helper sets the
+indexing and merge threads to nice 19 as they appear, the process being at 10), six runs
+each way by turns: p99 5.0-5.6 ms against 6.9-8.7 ms, searches of 20 ms or more 1, 0, 0, 2,
+0 against 7, 0, 1, 0, 3, 5 (one run of the lowered kind left out, disturbed from outside),
+and the builds 2 s longer in 27. The helper is up to 30 ms late for each thread, and a
+writer starts new ones after every commit, so this is short of what setting the priority
+where the threads start would give.
+
 **A writer with half as many threads as there are workers (2026-11-26).** A writer indexes
 with threads of its own, outside the pool, and every index has one: with as many as workers,
 four builds on four cores had sixteen. Measured on 4 CPUs, twice each (`small_chain.sh`),
