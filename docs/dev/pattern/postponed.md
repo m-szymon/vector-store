@@ -197,6 +197,10 @@ beside the searches of other indexes" in `stage-2-ordering.md` for what is done.
 - **The monitor waits with its build.** While a build's rows wait for their share, the CDC
   changes of that index wait behind them. Harmless while the index does not serve; a priority
   inversion should a full scan ever run on one that does.
+  With upstream's queue for each index (#698) this is how the queue works, not an accident
+  of the pool.
+- **Searches beside four builds after the merge**: 8.2-9.3 ms for 6.5-7.8, two runs each on
+  a busy machine. To be measured again.
 
 ## Open problems
 
