@@ -1949,6 +1949,41 @@ still intersects all grams. Whether `max_gram` 4 should be the default stays ope
 
 Raw results: `~/sct-results/20261028-125049-031151/` on the laptop that drove the run.
 
+### What a segment costs a search that does not open it (2026-12-01)
+
+AWS run `5acc68d0` (plan `aws_stretch_config`: the three indexes built over a loaded table of
+10M rows, by stretch) had its builds ready in 213-228 s, depth 1, nothing written again; and
+its phases bound by the index node 4-16% under run `9c9cba9d`, with the walk time per query
+up in every phase. Its indexes had 85 segments for 69.
+
+Locally, a settled index of 10M rows at three caps (`segcount_chain.sh`): a page of 20 for a
+keyword nothing holds cost 15.2-15.9 us at 70 segments, 20.3-20.7 at 90 and 27.8 at 126;
+the geometric mean of the 75 cells was 8-9% and 22% higher. So 0.22 us for every segment the
+index has, opened or not. A search took each segment's columns from the cache itself: a
+lock, a clone of the handles (a vector and some ten reference counts) and their drop, a
+segment; then sorted the segments, and took a write lock to prune the cache.
+
+The layout of a searcher's segments is now made once for the searcher (`Layout`,
+`PatternBackend::layout_for`, by the searcher's generation): the columns of each segment and
+the two orders a walk visits them in. A search borrows it. The same measurement after
+(`layout_chain.sh`; walk time of a page of 20, us):
+
+| cell | 70-71 segments, before | after | 126 segments, before | after |
+| --- | --- | --- | --- | --- |
+| nothing holds the keyword | 15.2 / 15.9 | 13.1 / 14.0 | 27.8 | 10.0 |
+| every row holds it | 15.2 / 16.6 | 10.5 / 9.9 | 23.3 | 6.0 |
+| 1 row in 9 | 14.7 / 16.4 | 5.6 / 6.7 | 23.7 | 6.5 |
+| 1 in 9, verified | 38.5 / 39.8 | 25.9 / 27.1 | 44.8 | 26.8 |
+
+Geometric mean of the 75 cells, after over before: 0.68 and 0.72 at 70-71 segments, 0.61 at
+126; 126 segments over 71 was 1.22 and is 1.09. What is left a segment is a keyword nothing
+holds: a look in each segment's dictionary.
+
+On AWS (run `3a8a400c` against `9c9cba9d`, 10M rows, one run each) the walk for a query was
+about a third of what it was; the phases of a keyword nothing holds gave 38% and 55% more
+queries a second, a keyword of 8 under writes 28% and 30% more, and the phases bound by the
+client did not change.
+
 ## Open questions and risks
 
 - ~~**The sort-key encoding is written twice**~~ Closed (stage 4): a range bound travels as a
