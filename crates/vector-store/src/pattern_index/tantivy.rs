@@ -227,6 +227,8 @@ struct PatternBackend {
     /// the handle itself is a cheap clone. Keyed by segment id, so a merge simply leaves stale
     /// entries behind, which `prune_columns` drops once they outnumber the live segments.
     columns: RwLock<HashMap<SegmentId, SegmentColumns>>,
+    /// The segments of the searcher last searched with, as a search wants them: see [`Layout`].
+    layout: RwLock<Option<Arc<Layout>>>,
     /// The table's primary-key layout: tokens and table order.
     key_layout: KeyLayout,
     /// What the repair of the layout has done so far: see `repair_step`.
@@ -998,6 +1000,22 @@ fn layout_runs(keys: &[u128]) -> Option<Runs> {
     (!found.runs.is_empty() && found.runs.len() <= MAX_RUNS).then_some(found)
 }
 
+/// The segments of one searcher, with their columns, in the two orders a search visits them in.
+/// Made once for a searcher and shared by its searches: a search that took each segment's columns
+/// from the cache itself paid a lock, a clone of the handles and their drop for every segment the
+/// index has, whether it opened the segment or not -- 0.22 us a segment, which was all that a
+/// keyword found at once or not at all cost (15 us a page at 70 segments, 28 us at 126).
+struct Layout {
+    /// The searcher's generation.
+    generation: u64,
+    /// A segment's ordinal in the searcher and its columns.
+    segments: Vec<(u32, SegmentColumns)>,
+    /// `segments` by descending highest layout key: the order of a walk from the top.
+    from_the_top: Vec<u32>,
+    /// `segments` by ascending lowest layout key: the order of a walk over the complement.
+    from_the_bottom: Vec<u32>,
+}
+
 /// One segment's columnar handles and the layout bounds the pruning reads from them.
 #[derive(Clone)]
 struct SegmentColumns {
@@ -1229,6 +1247,46 @@ impl PatternBackend {
 
     /// Drops cache entries, and adoptions, for segments a merge has retired, once they
     /// outnumber the live ones.
+    /// The layout of `searcher`'s segments: the one kept, if it is of this searcher, or a new one,
+    /// kept unless a later searcher's is.
+    fn layout_for(
+        &self,
+        searcher: &tantivy::Searcher,
+        opened: &mut u64,
+    ) -> anyhow::Result<Arc<Layout>> {
+        let generation = searcher.generation().generation_id();
+        if let Some(layout) = self.layout.read().unwrap().as_ref()
+            && layout.generation == generation
+        {
+            return Ok(Arc::clone(layout));
+        }
+        let segments = searcher
+            .segment_readers()
+            .iter()
+            .enumerate()
+            .map(|(ord, segment)| Ok((ord as u32, self.columns_for(segment, opened)?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.prune_columns(searcher.segment_readers());
+        let mut from_the_top: Vec<u32> = (0..segments.len() as u32).collect();
+        let mut from_the_bottom = from_the_top.clone();
+        from_the_top.sort_by_key(|&at| Reverse(segments[at as usize].1.layout_max));
+        from_the_bottom.sort_by_key(|&at| segments[at as usize].1.layout_min);
+        let layout = Arc::new(Layout {
+            generation,
+            segments,
+            from_the_top,
+            from_the_bottom,
+        });
+        let mut kept = self.layout.write().unwrap();
+        if kept
+            .as_ref()
+            .is_none_or(|kept| kept.generation < generation)
+        {
+            *kept = Some(Arc::clone(&layout));
+        }
+        Ok(layout)
+    }
+
     fn prune_columns(&self, live: &[SegmentReader]) {
         let keep =
             || -> HashSet<SegmentId> { live.iter().map(|segment| segment.segment_id()).collect() };
@@ -2294,6 +2352,7 @@ fn new_index(
         key_layout: key_layout.clone(),
         walk: WalkCounters::default(),
         columns: RwLock::new(HashMap::new()),
+        layout: RwLock::new(None),
         repair: RepairCounters::default(),
         adopted: Mutex::new(HashSet::new()),
         scan_rows: AtomicBool::new(false),
@@ -3514,26 +3573,31 @@ fn collect_matches_ordered(
 
     let started = Instant::now();
     let mut tally = WalkTally::default();
-    let mut segments = Vec::with_capacity(searcher.segment_readers().len());
-    for (segment_ord, segment) in searcher.segment_readers().iter().enumerate() {
-        let columns = state
-            .backend()
-            .columns_for(segment, &mut tally.column_opens)?;
+    let layout = state
+        .backend()
+        .layout_for(&searcher, &mut tally.column_opens)?;
+    // By descending upper bound, as the window orients the bounds.
+    let order = if window.complement {
+        &layout.from_the_bottom
+    } else {
+        &layout.from_the_top
+    };
+    let mut segments = Vec::with_capacity(order.len());
+    for &at in order {
+        let (segment_ord, columns) = &layout.segments[at as usize];
         let (lower_bound, upper_bound) =
             window.orient_bounds(columns.layout_min, columns.layout_max);
         // Ruled out from the bounds alone, so the segment is never opened.
         if window.overlaps(lower_bound, upper_bound) {
             segments.push((
-                segment_ord as u32,
-                segment,
+                *segment_ord,
+                &searcher.segment_readers()[*segment_ord as usize],
                 columns,
                 upper_bound,
                 lower_bound,
             ));
         }
     }
-    state.backend().prune_columns(searcher.segment_readers());
-    segments.sort_by_key(|(_, _, _, upper_bound, _)| Reverse(*upper_bound));
     tally.segments_considered = segments.len() as u64;
     let prepare = started.elapsed();
 
@@ -3585,10 +3649,9 @@ fn collect_matches_ordered(
     let mut first_round = true;
     loop {
         let mut deferred = false;
-        for (at, (segment_ord, segment, columns, upper_bound, lower_bound)) in
+        for (at, &(segment_ord, segment, columns, upper_bound, ref lower_bound)) in
             segments.iter().enumerate()
         {
-            let (segment_ord, upper_bound) = (*segment_ord, *upper_bound);
             // Read to its end in an earlier round: all over the last cut.
             if !first_round && !round.overlaps(*lower_bound, upper_bound) {
                 continue;
