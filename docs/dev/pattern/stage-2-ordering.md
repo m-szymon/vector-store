@@ -1277,8 +1277,8 @@ index lags behind its table (the mean lag of a tick's changes over 3 s, the gate
 already holds the repair back) are held by stretch of the order as a build's rows are, and
 written a stretch a commit, marked as placed. Changes the index keeps up with are written
 as they come, as before: the hold delays only rows that were seconds from being searchable
-anyway. A held row waits until its stretch is the fullest, or until a tick finds no lagging
-change, which writes them all; under a long load that can be most of the load.
+anyway. A held row waits until its stretch is the fullest, or until five ticks in a row find
+no lagging change, which writes them all; under a long load that can be most of the load.
 
 Nothing says how many rows such a load will bring, and a build's estimate from the tokens
 does not apply. So the stretches are cut for eight times the rows there are, the index's
@@ -1349,6 +1349,21 @@ The second run is the cut before the sample: a stretch just written got no bound
 of the keys stayed one stretch, and the repair wrote it again whole. With the sample the index
 is in order 27% sooner than with the changes written as they came, which is little over what
 two runs differ by; the repair still took some 500 steps.
+
+**A pause in the load does not end the hold (2026-12-02).** The held rows were all written at
+the first tick that found no change. A load that lags comes in bursts, as the gate of the
+repair already allows for (`LAG_QUIET_TICKS`), and a pause of one tick did two things: the
+rows held, most of the load when the sender is fast, were written in the stretches of the cut
+there was, and the stretches were dropped; the changes after the pause started stretches of
+their own, whose first cut began an epoch and sent every row written so far to the fresh
+tier. In a test of 200,000 rows with a pause of two ticks after 150,000
+(`a_load_through_cdc_goes_on_in_its_stretches_after_a_pause`), 150,000 rows were written
+again for the 25,000 of the same load without the pause. The rows now stay held until five
+ticks in a row bring none (`OPEN_QUIET_TICKS`), and the stretches stay until a change comes
+that does not lag: 25,000 either way. What it costs: the last rows of a load are searchable
+four ticks later. No AWS run has shown such a pause; the indexes there ended with the rows
+of one cut to repair. An index is kept in memory, so a restart is a build by full scan, and
+no hold goes on across it.
 
 **What a repair's step costs: the deletes (2026-12-02).** On AWS the repair after that load
 moved 14,500 rows a step and took a second for each, whatever was left to move. Traced
