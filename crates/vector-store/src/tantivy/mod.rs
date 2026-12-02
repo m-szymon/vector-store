@@ -61,6 +61,11 @@ use crate::worker::WorkerExt;
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 
+/// What the last `commit_and_reload` took, its commit and its reload, in microseconds: for the
+/// trace of a repair's holds.
+pub(crate) static LAST_COMMIT_MICROS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_RELOAD_MICROS: AtomicU64 = AtomicU64::new(0);
+
 /// What the documents of one commit are ordered by, for an index that asks for it.
 pub(crate) type CommitKey = Box<[u64]>;
 
@@ -92,6 +97,101 @@ const OPEN_SAMPLE_KEYS: usize = 65_536;
 
 /// The rows after which a cut of lagging changes that found too few held is tried again.
 const OPEN_RETRY_ROWS: usize = 1024;
+
+/// Where the rows a repair step moves are, as it read them under the writer's lock.
+pub(crate) struct Places {
+    /// The documents of the rows, by segment, ascending.
+    pub(crate) docs: HashMap<SegmentId, Vec<tantivy::DocId>>,
+    /// Every segment there was: one of these that holds none of the rows has nothing to delete.
+    pub(crate) live: std::collections::HashSet<SegmentId>,
+}
+
+/// The delete of the rows a repair step moves: in a segment the step read them from, the
+/// documents it read; in another it knew, nothing; in one it did not know -- a merge's output,
+/// the writer's own -- whatever carries the rows' terms, as a delete by term finds.
+#[derive(Clone)]
+struct MovedRows(Arc<(Places, Vec<tantivy::Term>)>);
+
+impl std::fmt::Debug for MovedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MovedRows({} rows)", self.0.1.len())
+    }
+}
+
+impl tantivy::query::Query for MovedRows {
+    fn weight(
+        &self,
+        _: tantivy::query::EnableScoring<'_>,
+    ) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl tantivy::query::Weight for MovedRows {
+    fn scorer(
+        &self,
+        reader: &tantivy::SegmentReader,
+        _: tantivy::Score,
+    ) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
+        let (places, terms) = &*self.0;
+        let id = reader.segment_id();
+        let docs = if let Some(docs) = places.docs.get(&id) {
+            docs.clone()
+        } else if places.live.contains(&id) {
+            Vec::new()
+        } else {
+            let mut docs = Vec::new();
+            for term in terms {
+                let postings = reader
+                    .inverted_index(term.field())?
+                    .read_postings(term, tantivy::schema::IndexRecordOption::Basic)?;
+                if let Some(mut postings) = postings {
+                    use tantivy::DocSet;
+                    while postings.doc() != tantivy::TERMINATED {
+                        docs.push(postings.doc());
+                        postings.advance();
+                    }
+                }
+            }
+            docs.sort_unstable();
+            docs.dedup();
+            docs
+        };
+        Ok(Box::new(tantivy::query::ConstScorer::new(
+            Docs(docs, 0),
+            1.0,
+        )))
+    }
+
+    fn explain(
+        &self,
+        _: &tantivy::SegmentReader,
+        _: tantivy::DocId,
+    ) -> tantivy::Result<tantivy::query::Explanation> {
+        Ok(tantivy::query::Explanation::new(
+            "a row a repair moves",
+            1.0,
+        ))
+    }
+}
+
+/// Document ids in ascending order, as a `DocSet`.
+struct Docs(Vec<tantivy::DocId>, usize);
+
+impl tantivy::DocSet for Docs {
+    fn advance(&mut self) -> tantivy::DocId {
+        self.1 += 1;
+        self.doc()
+    }
+
+    fn doc(&self) -> tantivy::DocId {
+        self.0.get(self.1).copied().unwrap_or(tantivy::TERMINATED)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.0.len() as u32
+    }
+}
 
 /// What a row of a build brings for `Stretches`, besides its key.
 #[derive(Clone, Copy, Debug)]
@@ -772,13 +872,29 @@ impl Writer {
     pub(crate) fn rewrite_documents(
         &mut self,
         docs: impl IntoIterator<Item = (tantivy::Term, TantivyDocument)>,
+        places: Option<Places>,
     ) -> tantivy::Result<usize> {
         // A held document of one of these rows would be written after its copy here.
         self.write_plain();
         self.write_held();
         let mut count = 0;
-        for (term, doc) in docs {
-            self.writer.delete_term(term);
+        let Some(places) = places else {
+            for (term, doc) in docs {
+                self.writer.delete_term(term);
+                self.writer.add_document(doc)?;
+                count += 1;
+            }
+            return Ok(count);
+        };
+        // One delete for all the rows, before any of their new copies: Tantivy applies a delete
+        // to every segment, and a term for each row was 14,000 lookups in each of them.
+        let (terms, docs): (Vec<_>, Vec<_>) = docs.into_iter().unzip();
+        if terms.is_empty() {
+            return Ok(0);
+        }
+        self.writer
+            .delete_query(Box::new(MovedRows(Arc::new((places, terms)))))?;
+        for doc in docs {
             self.writer.add_document(doc)?;
             count += 1;
         }
@@ -1263,10 +1379,15 @@ impl<E> Index<E> {
     /// Commits `writer` and reloads the reader before returning, for a caller that has to read
     /// what it has just committed rather than wait for the reload task.
     pub(crate) fn commit_and_reload(&self, writer: &mut Writer) -> tantivy::Result<()> {
+        let started = std::time::Instant::now();
         let (commit_opstamp, guards) = writer.commit()?;
+        LAST_COMMIT_MICROS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.reader
             .drop_guards_when_searchable(commit_opstamp, guards);
-        self.reader.inner.reload()
+        let started = std::time::Instant::now();
+        let reloaded = self.reader.inner.reload();
+        LAST_RELOAD_MICROS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        reloaded
     }
 }
 
@@ -1984,6 +2105,84 @@ mod tests {
             .unwrap();
         writer.commit().unwrap();
         assert!(fresh(&before, own) >= threads);
+    }
+
+    /// The delete of the rows a repair step moves takes the documents the step read where it
+    /// read them, looks nowhere in the other segments there were, and still finds the rows in
+    /// a segment made since: here the merge of the two there were.
+    #[test]
+    fn moved_rows_are_deleted_where_they_were_read_and_in_a_segment_merged_since() {
+        use tantivy::schema::STORED;
+        for merged in [false, true] {
+            let mut schema = Schema::builder();
+            let id = schema.add_u64_field("id", INDEXED | STORED | FAST);
+            let index = tantivy::Index::create_in_ram(schema.build());
+            let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+            writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+            let add = |writer: &IndexWriter, row: u64| {
+                let mut doc = TantivyDocument::default();
+                doc.add_u64(id, row);
+                writer.add_document(doc).unwrap();
+            };
+            for row in 0..10 {
+                add(&writer, row);
+            }
+            writer.commit().unwrap();
+            for row in 10..20 {
+                add(&writer, row);
+            }
+            writer.commit().unwrap();
+            let searcher = index.reader().unwrap().searcher();
+            let readers = searcher.segment_readers();
+            assert_eq!(readers.len(), 2);
+            // The rows 0, 3 and 12 are moved; where they are is read as a repair step reads it.
+            let moved = [0u64, 3, 12];
+            let mut docs: HashMap<SegmentId, Vec<tantivy::DocId>> = HashMap::new();
+            for reader in readers {
+                let column = reader.fast_fields().u64("id").unwrap();
+                let read: Vec<_> = (0..reader.max_doc())
+                    .filter(|&doc| moved.contains(&column.first(doc).unwrap()))
+                    .collect();
+                if !read.is_empty() {
+                    docs.insert(reader.segment_id(), read);
+                }
+            }
+            let live = readers.iter().map(|reader| reader.segment_id()).collect();
+            if merged {
+                let ids: Vec<_> = readers.iter().map(|reader| reader.segment_id()).collect();
+                writer.merge(&ids).wait().unwrap();
+            }
+            let terms = moved
+                .iter()
+                .map(|&row| tantivy::Term::from_field_u64(id, row))
+                .collect();
+            writer
+                .delete_query(Box::new(MovedRows(Arc::new((
+                    Places { docs, live },
+                    terms,
+                )))))
+                .unwrap();
+            for row in moved {
+                add(&writer, row);
+            }
+            writer.commit().unwrap();
+            let searcher = index.reader().unwrap().searcher();
+            let mut rows = Vec::new();
+            for reader in searcher.segment_readers() {
+                let column = reader.fast_fields().u64("id").unwrap();
+                rows.extend(
+                    (0..reader.max_doc())
+                        .filter(|&doc| {
+                            reader
+                                .alive_bitset()
+                                .is_none_or(|alive| alive.is_alive(doc))
+                        })
+                        .map(|doc| column.first(doc).unwrap()),
+                );
+            }
+            rows.sort_unstable();
+            assert_eq!(rows, (0..20).collect::<Vec<u64>>(), "merged: {merged}");
+        }
     }
 
     /// The stretches of lagging changes are cut from the keys that came, not from the rows held

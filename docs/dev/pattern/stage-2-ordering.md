@@ -1347,6 +1347,50 @@ of the keys stayed one stretch, and the repair wrote it again whole. With the sa
 is in order 27% sooner than with the changes written as they came, which is little over what
 two runs differ by; the repair still took some 500 steps.
 
+**What a repair's step costs: the deletes (2026-12-02).** On AWS the repair after that load
+moved 14,500 rows a step and took a second for each, whatever was left to move. Traced
+locally (`BUILD_REPAIR=trace`, 10M rows through CDC, one index, 4 CPUs), a step of 14,500
+rows held the writer 170 ms: 22 to read the rows back, 17 to add them, and 127 in the
+commit; a step of one row committed in 7 ms. The commit grew with the index's segments,
+127 ms at 139 and 200 ms at 270. A row moved was deleted by its term, and Tantivy applies a
+delete to every segment: 14,500 lookups in each of them, for rows that one or two hold.
+
+A step now deletes its rows with one query that knows where they are (`MovedRows` in
+`tantivy/mod.rs`; a delete may be any query): in a segment the step read rows from, the
+documents it read; in another segment there was, nothing, with no lookup; in a segment it
+did not know -- the output of a merge that ended meanwhile, the writer's own -- whatever
+carries the rows' terms, as before. The step reads the rows under the writer's lock from
+what it has just committed, so no other copy of them is live.
+
+| deletes | repaired in | commit of a step | writer held in all |
+| --- | --- | --- | --- |
+| by term | 43.7 s, 43.4 s | 123 ms, 131 ms | 23.2 s, 24.8 s |
+| by where the rows are | 33.5 s, 33.5 s | 32 ms, 31 ms | 11.4 s, 11.5 s |
+
+Two runs each, the same binary (`placed_chain.sh`, `BUILD_DELETES=terms` for the old way);
+8 s of each time is the wait for the index to be still. The layout at the end is the same:
+depth 1, 116-121 segments, 1.85M rows written again.
+
+An example. The index has 200 segments and a step moves 14,500 rows that lie in two fresh
+segments, A and B. By term, each of the 14,500 deletes is looked up in all 200 segments: 2.9M
+lookups, all but 14,500 of them finding nothing. By where the rows are, A and B get the
+document ids the step has just read, with no lookup; the other 198 segments are known to
+hold none of the rows and are passed over. If a merge joined B to a segment C while the step
+ran, its output D is a segment the step did not know: there, and only there, the 14,500
+terms are looked up, as they were everywhere before. So the cost of a step's deletes follows
+the rows it moves, not the size of the index.
+
+On AWS (2026-12-02, runs `f7f4fb79` by term and `9c3cdbb2` by where the rows are, the same
+plan and instances, 10M rows through CDC beside two other indexes): the index in table order
+moved its 3.5M fresh rows in 95 s for 270 s, 4.4 steps a second for one, and was settled
+147 s after it caught up for 336 s; a second index of the same plan, 125 s for 250 s. The
+segments at the end are the same, 85 for 84.
+
+Tried and not taken: the merges of ordered segments, or all merges, held back until the
+repair has no row left to move, so that a step's rows are not merged into their stretch's
+segment at once and again later. 57-60 s for 44 s: more segments, and each delete looked
+for in more of them.
+
 **On upstream's batched changes (2026-11-30).** Upstream reworked how changes reach a
 Tantivy index (#698): a queue for each index, and a task that takes what waits in it and
 applies it as one job of the pool, where each change was a job of its own. The series sits
