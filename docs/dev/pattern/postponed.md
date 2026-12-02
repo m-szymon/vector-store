@@ -113,7 +113,7 @@ commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
   blind to how long the load goes on, so between an eighth and all of its rows are written
   again; a repair step over a narrow stretch samples the whole fresh tier; the held rows are
   not counted against the memory limit; a lag that hovers around 3 s ends the hold and
-  starts it again. Not run on a cluster. Also left as before: a build in token order with ordering columns, whose
+  starts it again (a pause of under five ticks no longer does). Also left as before: a build in token order with ordering columns, whose
   rows come in no order of the columns. Run against a real scan once, on one node with 600,000
   rows; not yet on a cluster, nor at a size where the estimate matters more.
 - **A keyword in few rows on rows in no order** still costs up to twice what the segment

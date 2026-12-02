@@ -88,6 +88,10 @@ const STRETCH_MAX: usize = 65_536;
 /// room for: see `Stretches::cut_open`.
 const OPEN_GROWTH: usize = 8;
 
+/// Ticks without a lagging change before the ones held are all written: as many as end a lag
+/// for the repair (`LAG_QUIET_TICKS` of the pattern index).
+const OPEN_QUIET_TICKS: u32 = 5;
+
 /// The most lagging changes held before their stretches are cut, while the index has twice as
 /// many rows in order: see `Stretches::cut_open`.
 const OPEN_UNCUT_ROWS: usize = 262_144;
@@ -257,6 +261,8 @@ struct Stretches {
     /// of a tick.
     since_commit: usize,
     arrived: bool,
+    /// The ticks' commits in a row that found no row come since the one before.
+    quiet_ticks: u32,
     /// What a document written by stretch is marked with: see `Index::placed_epoch`.
     epoch: u64,
     /// Set for lagging changes, whose size is open.
@@ -314,6 +320,7 @@ impl Stretches {
             rows: 0,
             since_commit: 0,
             arrived: false,
+            quiet_ticks: 0,
             sample: Vec::new(),
             sampled: 0,
             dice: 0x9E37_79B9_7F4A_7C15,
@@ -611,6 +618,18 @@ impl Writer {
                 build = None;
             }
         }
+        // A change that does not lag ends a load through CDC: the index has caught up, or
+        // nothing came for long enough. Lagging changes that come later are another load, and
+        // their stretches are cut anew. A pause shorter than that leaves the stretches as they
+        // are, emptied by the tick that found it (`commit_on_tick`).
+        if build.is_none()
+            && self
+                .stretches
+                .as_ref()
+                .is_some_and(|stretches| stretches.open.is_some() && stretches.rows == 0)
+        {
+            self.stretches = None;
+        }
         if let (Some(_), Some(build)) = (&key, build) {
             if self.stretches.is_none() {
                 let placed = self.writer.index().schema().get_field(build.placed)?;
@@ -771,10 +790,18 @@ impl Writer {
     /// ended or stalled, and the rows held by stretch are all written: a stretch a commit, so
     /// that no segment holds two.
     fn commit_on_tick(&mut self) -> tantivy::Result<(Opstamp, Vec<AsyncInProgress>)> {
-        let quiet = self
-            .stretches
-            .as_mut()
-            .is_some_and(|stretches| !std::mem::take(&mut stretches.arrived));
+        // A load through CDC that lags comes in bursts: its rows stay held through a pause
+        // of fewer ticks than end a lag. Written at the first tick without a change, they
+        // would be in the stretches of the cut there is, and the next cut, which they would
+        // have gone into for nothing, would have them all written again.
+        let quiet = self.stretches.as_mut().is_some_and(|stretches| {
+            if std::mem::take(&mut stretches.arrived) {
+                stretches.quiet_ticks = 0;
+                return false;
+            }
+            stretches.quiet_ticks += 1;
+            stretches.open.is_none() || stretches.quiet_ticks >= OPEN_QUIET_TICKS
+        });
         if quiet {
             if self
                 .stretches
@@ -788,14 +815,8 @@ impl Writer {
                 self.write_stretch(true);
                 self.commit_writer()?;
             }
-            // Lagging changes that come later are another load: cut anew.
-            if self
-                .stretches
-                .as_ref()
-                .is_some_and(|stretches| stretches.open.is_some())
-            {
-                self.stretches = None;
-            }
+            // The stretches stay: a load that lags comes in bursts, and the changes of the
+            // next one go on in them (`add_document` ends them).
         }
         self.commit()
     }

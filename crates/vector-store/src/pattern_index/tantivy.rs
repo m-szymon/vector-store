@@ -7601,6 +7601,16 @@ mod tests {
         ids: impl IntoIterator<Item = u64>,
         name: fn(u64) -> String,
     ) {
+        send_late_rows(sender, ids, name, true).await;
+    }
+
+    /// As `send_lagging_rows`; without `head`, the rows of a load already known to lag.
+    async fn send_late_rows(
+        sender: &mpsc::Sender<PatternIndex>,
+        ids: impl IntoIterator<Item = u64>,
+        name: fn(u64) -> String,
+        head: bool,
+    ) {
         let histogram =
             prometheus::Histogram::with_opts(prometheus::HistogramOpts::new("lag", "lag")).unwrap();
         for (sent, primary) in ids.into_iter().enumerate() {
@@ -7616,7 +7626,7 @@ mod tests {
                 .add_document(test_partition_id(), primary.into(), name(primary), guard)
                 .await
                 .unwrap();
-            if sent == 200 {
+            if head && sent == 200 {
                 tokio::time::sleep(Duration::from_millis(2500)).await;
             }
         }
@@ -7650,6 +7660,46 @@ mod tests {
             "{:?}",
             stats.rewrite
         );
+        let (found, _) = all_pages(&sender, "将军", 1000, SortOrder::Asc).await;
+        assert!(
+            found == (1..=rows as i64).collect::<Vec<_>>(),
+            "every row, in order"
+        );
+    }
+
+    /// A load through CDC that pauses for a tick or two keeps its rows held and goes on in the
+    /// stretches it had: the rows held through the pause are not written, to be written again
+    /// at the next cut.
+    #[rstest]
+    #[timeout(Duration::from_secs(240))]
+    #[tokio::test]
+    async fn a_load_through_cdc_goes_on_in_its_stretches_after_a_pause() {
+        let cap = 8_000;
+        let rows = 200_000u64;
+        let sender = make_sender_with_threshold(capped_options(cap), 2_000);
+        let named: fn(u64) -> String = |id| format!("row{id}将军");
+        let order: Vec<u64> = shuffled(rows).collect();
+        let (first, rest) = order.split_at(150_000);
+        send_late_rows(&sender, first.iter().copied(), named, true).await;
+        // The pause: a tick finds no change and writes what is held, and the changes go on
+        // before the ticks that end a lag have passed.
+        tokio::time::sleep(TEST_COMMIT_INTERVAL * 5 / 2).await;
+        send_late_rows(&sender, rest.iter().copied(), named, false).await;
+        let stats = settled(&sender, 200, |stats| {
+            stats.overlap.fresh_rows == 0
+                && !stats.rewrite.pending
+                && stats.tantivy.num_docs == rows
+                && stats.segments.iter().all(|segment| segment.docs <= cap)
+        })
+        .await;
+        // As without the pause: the rows written before the last cut, not the 150,000 held
+        // through it.
+        assert!(
+            (1..rows / 2).contains(&stats.rewrite.docs_rewritten),
+            "{:?}",
+            stats.rewrite
+        );
+        assert_eq!(stats.overlap.depth_max, 1, "{:?}", stats.segments);
         let (found, _) = all_pages(&sender, "将军", 1000, SortOrder::Asc).await;
         assert!(
             found == (1..=rows as i64).collect::<Vec<_>>(),
