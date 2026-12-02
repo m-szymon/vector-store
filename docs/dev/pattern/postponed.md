@@ -83,7 +83,22 @@ it ends; see "A budget for a request" in `stage-2-ordering.md`. Left out, each a
 
 An index option storing gram positions, so that a keyword past `max_gram` is decided from the
 postings and not the store. Removes the false-candidate cost (11 ms a page of 20, 1.5 s in the
-worst cell of the matrix). Index size not estimated.
+worst cell of the matrix).
+
+Implemented 2026-11-30 as `'positions': 'true'` on the branch `pattern-index-poc-followup`,
+and kept there as an option; it is not on this branch. Measured on AWS against an index
+without it in the same run (runs `f7f4fb79` and `9c3cdbb2`, 2026-12-02, 10M names of up to
+32 characters, the option's phases first in both):
+
+- The index is 32% larger, 89 bytes a name for 67.
+- No stored value is read. A keyword of 4 characters gives the same queries a second with
+  the index node at 32-36% of its CPUs for 60-66%.
+- A keyword of 8 characters or more gives fewer queries a second: 16 characters 31% and 16%
+  fewer, 32 characters 14% and 10%, 8 characters 11% fewer and 1% more.
+- Under 2000 writes a second the index lags 2.9 s for 1.8 s (the first run).
+
+So it is not a default. Where it would pay: keywords that meet many false candidates on a
+node with CPUs to spare for the larger postings.
 
 ### 7. Sorting each commit
 
