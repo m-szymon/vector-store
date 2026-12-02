@@ -1331,7 +1331,21 @@ before each cut than a real load would see.
 Three indexes loaded through CDC in a local cluster, 3M rows, vector-store held to 4 CPUs,
 one run each (`local_settle_3M_config.yaml` of the cluster tests): the index in the table's
 order caught up 1275 s after the load and was in order 80 s later, for 1470 s and 70 s with
-the changes written as they came. Not run on AWS.
+the changes written as they came.
+
+On AWS (plan `aws_hold_positions_config`: three indexes of 10M rows loaded through CDC, the
+index node an r8g.xlarge; one run each), the index in the table's order:
+
+| run | lagging changes | caught up after the load | in order after that | segments |
+| --- | --- | --- | --- | --- |
+| `9c9cba9d` | as they came | 560 s | 459 s | 69 |
+| `3a8a400c` | held by stretch, cut by the rows held | 515 s | 711 s | 78 |
+| `f7f4fb79` | held by stretch, cut by the sample | 591 s | 336 s | 84 |
+
+The second run is the cut before the sample: a stretch just written got no bound, a sixteenth
+of the keys stayed one stretch, and the repair wrote it again whole. With the sample the index
+is in order 27% sooner than with the changes written as they came, which is little over what
+two runs differ by; the repair still took some 500 steps.
 
 **On upstream's batched changes (2026-11-30).** Upstream reworked how changes reach a
 Tantivy index (#698): a queue for each index, and a task that takes what waits in it and
