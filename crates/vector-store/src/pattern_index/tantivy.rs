@@ -1994,6 +1994,7 @@ fn read_rows(
     segment: &SegmentReader,
     wanted: impl Fn(u128) -> bool,
     rows: &mut Vec<MovedRow>,
+    read: &mut Vec<tantivy::DocId>,
 ) -> anyhow::Result<()> {
     let backend = state.backend();
     let text_field = state.schema.get_field(TEXT_FIELD).unwrap();
@@ -2038,6 +2039,7 @@ fn read_rows(
             layout_key,
             (primary_id_term(&state.schema, primary_id), new_doc),
         ));
+        read.push(doc_id);
     }
     Ok(())
 }
@@ -2251,6 +2253,8 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
             .map(|(piece, ordered)| (piece.id, (*piece, ordered)))
             .collect();
         let mut moved = Vec::new();
+        // Where each moved row is now, so that its delete is not looked for in every segment.
+        let mut places: HashMap<SegmentId, Vec<tantivy::DocId>> = HashMap::new();
         for segment in searcher.segment_readers() {
             let Some(&(piece, ordered)) = by_id.get(&segment.segment_id()) else {
                 continue;
@@ -2263,6 +2267,7 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
             // A fresh row only where the plan counted them: a cluster's keys may reach past the
             // step's range, and a part that does spans fresh rows the plan left for later steps,
             // any number of them.
+            let mut read = Vec::new();
             read_rows(
                 state,
                 segment,
@@ -2272,7 +2277,11 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
                         && (ordered || in_range(key) || walk_off(OFF_HOLD_BOUND))
                 },
                 &mut moved,
+                &mut read,
             )?;
+            if !read.is_empty() {
+                places.insert(segment.segment_id(), read);
+            }
         }
         // In key order: the writer's threads each take an ordered share of what is added, so
         // the pieces are sorted runs, which the walk takes from the end it needs (see
@@ -2283,8 +2292,16 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
         let rows = moved.len();
         let read = held.elapsed();
         repair_phase(23);
+        let places = (!walk_off(OFF_PLACED_DELETES)).then(|| crate::tantivy::Places {
+            docs: places,
+            live: searcher
+                .segment_readers()
+                .iter()
+                .map(|segment| segment.segment_id())
+                .collect(),
+        });
         writer
-            .rewrite_documents(moved.into_iter().map(|(_, row)| row))
+            .rewrite_documents(moved.into_iter().map(|(_, row)| row), places)
             .map_err(|e| anyhow!("pattern: failed to repair a range: {e}"))?;
         let rewritten = held.elapsed();
         repair_phase(24);
@@ -2294,7 +2311,10 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
         #[cfg(test)]
         if walk_off(OFF_TRACE_REPAIR) {
             println!(
-                "REPAIR range hold: {rows} rows of {planned} planned, waited {:.2}s, held {:.2}s: commit {:.2}s, read to {:.2}s, rewrite to {:.2}s",
+                "REPAIR range hold: {rows} rows of {planned} planned, last commit {} us, reload {} us, {} segments, waited {:.2}s, held {:.2}s: commit {:.2}s, read to {:.2}s, rewrite to {:.2}s",
+                crate::tantivy::LAST_COMMIT_MICROS.load(Relaxed),
+                crate::tantivy::LAST_RELOAD_MICROS.load(Relaxed),
+                state.reader.searcher().segment_readers().len(),
                 (held - waiting).as_secs_f64(),
                 held.elapsed().as_secs_f64(),
                 committed.as_secs_f64(),
@@ -2717,6 +2737,8 @@ const OFF_DEFER: u32 = 65536;
 const OFF_COUNT_SWEEP: u32 = 32768;
 /// The repair's holds of the writer without a place in the worker pool.
 const OFF_POOL_PLACE: u32 = 8192;
+/// The rows a repair moves deleted by their terms, looked for in every segment.
+const OFF_PLACED_DELETES: u32 = 262_144;
 /// Ticks with a repair pending, and of those with changes lagging. For a benchmark test.
 #[cfg(test)]
 static GATE_TICKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -9058,6 +9080,10 @@ mod tests {
             // BUILD_REPAIR=trace: what each hold of the writer by a repair step took.
             if std::env::var("BUILD_REPAIR").is_ok_and(|repair| repair == "trace") {
                 WALK_OFF.fetch_or(OFF_TRACE_REPAIR, Relaxed);
+            }
+            // BUILD_DELETES=terms: a repair's deletes by term, as before.
+            if std::env::var("BUILD_DELETES").is_ok_and(|deletes| deletes == "terms") {
+                WALK_OFF.fetch_or(OFF_PLACED_DELETES, Relaxed);
             }
             phase.store(3, Relaxed);
             let before = reading();
