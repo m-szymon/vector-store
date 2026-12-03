@@ -29,6 +29,12 @@
 //! ([`WorkerExt::spawn_background_blocking`]): a full scan then waits for that, at the pace of
 //! its share, without holding up what the other classes send through the same channel.
 //!
+//! A task runs on its worker's own thread, and handing it over and waiting for it costs more
+//! than a small task takes: a build's task writes a few rows in about 36 us, and held its
+//! worker for 74-83 us. So the thread that has run a background task goes on with the ones
+//! queued behind it for as long as the policy would pick a background task next, up to
+//! [`BACKGROUND_HOP`]: one hand-over for all of them.
+//!
 //! Work that runs on a thread of its own -- the repair of a pattern index, which holds its
 //! writer for most of a second at a time -- takes a
 //! [`Place`] among the background tasks for as long as it runs: a worker lends it in the turn
@@ -268,6 +274,24 @@ fn background_cap(workers: usize) -> usize {
     (workers / 2).max(1)
 }
 
+/// How long a worker's thread goes on with queued background tasks after the one it was handed:
+/// see the module documentation. Four builds of 1M rows beside searches were searchable in
+/// 25.2-28.2 s with a hand-over for each task and in 21.2-22.2 s with this, the searches'
+/// p99 at 5 ms either way. With the tasks run on the runtime's threads it was 19.2-20.2 s, and
+/// a commit kept searches waiting for up to 0.2 s.
+const BACKGROUND_HOP: Duration = Duration::from_millis(1);
+
+/// A benchmark test's switch: a hand-over for each background task.
+#[cfg(test)]
+pub(crate) static BACKGROUND_HOP_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// The tasks handed to this worker's thread so far, for a test to tell hand-overs apart.
+    static HANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// How a free worker chooses between the queues when more than one has work.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Scheduling {
@@ -467,6 +491,34 @@ impl Queues {
         Some((queued, class))
     }
 
+    /// The next background task, for the thread that has just run one, if the policy would pick
+    /// a background task now: see [`BACKGROUND_HOP`]. The thread already has its place among
+    /// the background tasks, so the cap is not asked. A place to lend is left for a worker.
+    fn take_more_background(&mut self, scheduling: &Scheduling, now: Instant) -> Option<Queued> {
+        let background = TaskClass::Background.index();
+        if !matches!(
+            self.by_class[background].front()?.msg,
+            Worker::SpawnBlocking { .. }
+        ) {
+            return None;
+        }
+        let waiting = Waiting {
+            search: !self.by_class[TaskClass::Search.index()].is_empty(),
+            oldest_indexing: self.by_class[TaskClass::Indexing.index()]
+                .front()
+                .map(|queued| now.saturating_duration_since(queued.enqueued)),
+            background: true,
+        };
+        if pick_class(waiting, self.recent.shares(now), scheduling) != Some(TaskClass::Background) {
+            return None;
+        }
+        let queued = self.by_class[background].pop_front()?;
+        if let Some(admitted) = self.not_admitted.pop_front() {
+            _ = admitted.send(());
+        }
+        Some(queued)
+    }
+
     fn is_empty(&self) -> bool {
         self.by_class.iter().all(VecDeque::is_empty)
     }
@@ -532,6 +584,8 @@ impl Thread {
             .name(format!("worker-{id}"))
             .spawn(move || {
                 while let Some((task, tx)) = rx.blocking_recv() {
+                    #[cfg(test)]
+                    HANDED.with(|handed| handed.set(handed.get() + 1));
                     let result = panic::catch_unwind(AssertUnwindSafe(task));
                     _ = tx.send(result);
                 }
@@ -564,6 +618,45 @@ impl IncrementGuard<'_> {
 impl Drop for IncrementGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// On a worker's thread, after a background task that began at `hop`: runs the background
+/// tasks queued behind it while the policy would pick one next, until `BACKGROUND_HOP` has
+/// passed. Their time running is added to `more_busy`, for the worker to tell from the first's.
+fn run_more_background(shared: &Shared, hop: Instant, more_busy: &AtomicU64) {
+    #[cfg(test)]
+    if BACKGROUND_HOP_OFF.load(Ordering::Relaxed) {
+        return;
+    }
+    loop {
+        let started = Instant::now();
+        if started.saturating_duration_since(hop) >= BACKGROUND_HOP {
+            return;
+        }
+        let queued = {
+            let scheduling = *shared.scheduling.borrow();
+            shared
+                .queues
+                .lock()
+                .unwrap()
+                .take_more_background(&scheduling, started)
+        };
+        let Some(Queued {
+            msg: Worker::SpawnBlocking { task, .. },
+            enqueued,
+        }) = queued
+        else {
+            return;
+        };
+        task();
+        let busy = started.elapsed();
+        STATS.record(
+            TaskClass::Background,
+            started.saturating_duration_since(enqueued),
+            busy,
+        );
+        more_busy.fetch_add(busy.as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -648,6 +741,7 @@ pub(crate) fn with_scheduling(scheduling: watch::Receiver<Scheduling>) -> Sender
         let shared = Arc::clone(&shared);
         let thread = Thread::new(id);
         let non_blocking_in_flow = Arc::clone(&non_blocking_in_flow);
+        let more_busy = Arc::new(AtomicU64::new(0));
         tokio::spawn(perf::hotpath_async(
             async move {
                 debug!("starting");
@@ -687,6 +781,16 @@ pub(crate) fn with_scheduling(scheduling: watch::Receiver<Scheduling>) -> Sender
                                 task();
                             }
                         }
+                        Worker::SpawnBlocking { task, .. } if class == TaskClass::Background => {
+                            let shared = Arc::clone(&shared);
+                            let more_busy = Arc::clone(&more_busy);
+                            thread
+                                .run(Box::new(move || {
+                                    task();
+                                    run_more_background(&shared, started, &more_busy);
+                                }))
+                                .await;
+                        }
                         Worker::SpawnBlocking { task, .. } => {
                             thread.run(task).await;
                         }
@@ -704,7 +808,10 @@ pub(crate) fn with_scheduling(scheduling: watch::Receiver<Scheduling>) -> Sender
 
                     let finished = Instant::now();
                     let busy = finished.saturating_duration_since(started);
-                    STATS.record(class, queue_wait, busy);
+                    // The tasks its thread went on with are counted there: the rest is this one's.
+                    let own = busy
+                        .saturating_sub(Duration::from_nanos(more_busy.swap(0, Ordering::Relaxed)));
+                    STATS.record(class, queue_wait, own);
                     #[cfg(test)]
                     if queue_wait.max(busy) >= Duration::from_millis(2)
                         && let Some(trace) = TRACE.lock().unwrap().as_mut()
@@ -1045,6 +1152,52 @@ mod tests {
         let ran = tokio::time::timeout(Duration::from_secs(5), ran_rx.recv()).await;
         assert_eq!(ran.unwrap().unwrap(), "after");
         thread.join().unwrap();
+    }
+
+    /// Background tasks queued behind one another are run by a worker's thread in fewer
+    /// hand-overs than there are tasks, and all of them are run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn queued_background_tasks_share_a_hand_over() {
+        const TASKS: usize = 40;
+        let worker = new();
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let (held_tx, held_rx) = async_channel::unbounded::<()>();
+        let workers: usize = perf::num_workers().into();
+        for _ in 0..workers {
+            let (release_rx, held_tx) = (release_rx.clone(), held_tx.clone());
+            worker
+                .spawn_async(move || async move {
+                    held_tx.send(()).await.unwrap();
+                    _ = release_rx.recv().await;
+                })
+                .await;
+        }
+        for _ in 0..workers {
+            held_rx.recv().await.unwrap();
+        }
+        let (ran_tx, ran_rx) = async_channel::unbounded();
+        // Each from a task of its own: the pool queues a background task at once, and its sender
+        // waits until the queue has room.
+        for _ in 0..TASKS {
+            let (worker, ran_tx) = (worker.clone(), ran_tx.clone());
+            tokio::spawn(async move {
+                worker
+                    .spawn_background_blocking(move || {
+                        let hand_over =
+                            (thread::current().id(), HANDED.with(|handed| handed.get()));
+                        ran_tx.try_send(hand_over).unwrap();
+                    })
+                    .await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_tx.close();
+        let mut hand_overs = std::collections::HashSet::new();
+        for _ in 0..TASKS {
+            let hand_over = tokio::time::timeout(Duration::from_secs(5), ran_rx.recv()).await;
+            hand_overs.insert(hand_over.unwrap().unwrap());
+        }
+        assert!(hand_overs.len() < TASKS / 2, "{}", hand_overs.len());
     }
 
     /// The pool takes as many background tasks as its queue has room for; the sender of one

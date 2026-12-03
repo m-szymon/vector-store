@@ -2017,6 +2017,32 @@ still intersects all grams. Whether `max_gram` 4 should be the default stays ope
 
 Raw results: `~/sct-results/20261028-125049-031151/` on the laptop that drove the run.
 
+### Background tasks that share a hand-over to the worker's thread (2026-12-03)
+
+Upstream's workers run their blocking tasks on a thread of their own (#722): the worker hands
+the task over and waits for the answer. For a search of 0.7 ms that is nothing. A build's
+task writes about five rows in 36 us, and with the hand-over it held its worker for 74-83 us:
+the cap of two workers on background work then bounds four builds at half the rows a second.
+After the move onto upstream's master four builds of 1M rows beside 8 searchers were
+searchable in 26-29 s, against 19-21 s before it.
+
+The thread that has run a background task now goes on with the background tasks queued
+behind it, for up to 1 ms (`BACKGROUND_HOP`), while the policy would pick a background task
+next: a waiting search or a live write past its age ends the run at the next task. The cap
+and the shares count the time as before, as the worker is busy for all of it. Four builds of
+1M rows held by stretch beside 8 searchers 5 ms apart, on 4 CPUs (`BUILD_HOP=each` for a
+hand-over per task; three rounds, `hop2_bench.sh`):
+
+| hand-over | builds searchable in | a background task holds a worker | searches a second | p99 | longest search |
+| --- | --- | --- | --- | --- | --- |
+| one per task | 25.2-28.2 s | 72-81 us | 1193-1200 | 4.6-5.1 ms | 13-20 ms |
+| shared | 21.2-22.2 s | 58-60 us | 1161-1168 | 4.9-5.0 ms | 13-21 ms |
+
+The searches lose 3%, as the builds take the time they are allowed sooner. A load of 10M rows
+through CDC with its repair is the same either way (repaired in 33.4 and 34.5 s). Running the
+tasks on the runtime's threads instead gave 19.2-20.2 s, and searches of 135-216 ms beside a
+commit: what #722 removed.
+
 ### What a segment costs a search that does not open it (2026-12-01)
 
 AWS run `5acc68d0` (plan `aws_stretch_config`: the three indexes built over a loaded table of
