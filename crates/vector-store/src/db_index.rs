@@ -258,7 +258,12 @@ pub(crate) async fn new<T: DbDriver>(
     let statements =
         Arc::new(Statements::new(db_driver.clone(), db_session.clone(), metadata.clone()).await?);
 
-    let semaphore = Arc::new(Semaphore::new(concurrency_limit()));
+    // The changed rows of this index fetched from the base table at once, by both CDC readers.
+    let cdc_fetches = config_rx
+        .borrow()
+        .cdc_fetch_concurrency
+        .map_or_else(concurrency_limit, NonZeroUsize::get);
+    let semaphore = Arc::new(Semaphore::new(cdc_fetches));
 
     let fetch_permits = Arc::new(Semaphore::new(concurrency_limit()));
 

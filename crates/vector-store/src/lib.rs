@@ -252,6 +252,9 @@ pub struct Config {
     pub cdc_sleep_interval: Option<Duration>,
     pub cdc_fine_safety_interval: Option<Duration>,
     pub cdc_fine_sleep_interval: Option<Duration>,
+    /// The fetches of changed rows from the base table in flight at once for one index: the
+    /// number of workers times three when not set.
+    pub cdc_fetch_concurrency: Option<NonZeroUsize>,
     pub monitor_indexes_interval: Option<Duration>,
     pub engine_status_update_interval: Option<Duration>,
     pub disable_colors: bool,
@@ -296,6 +299,7 @@ impl Default for Config {
             cdc_sleep_interval: None,
             cdc_fine_safety_interval: None,
             cdc_fine_sleep_interval: None,
+            cdc_fetch_concurrency: None,
             monitor_indexes_interval: None,
             engine_status_update_interval: None,
         }
