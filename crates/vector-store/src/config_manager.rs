@@ -585,6 +585,16 @@ pub async fn load_config(env: impl Fn(&str) -> anyhow::Result<String>) -> anyhow
         .map(|v| v.parse_duration())
         .transpose()?;
 
+    if let Ok(cdc_fetch_concurrency) = env("VECTOR_STORE_CDC_FETCH_CONCURRENCY") {
+        let concurrency = cdc_fetch_concurrency
+            .trim()
+            .parse::<NonZeroUsize>()
+            .map_err(|_| {
+                anyhow!("Unable to parse VECTOR_STORE_CDC_FETCH_CONCURRENCY env (positive integer)")
+            })?;
+        config.cdc_fetch_concurrency = Some(concurrency);
+    }
+
     config.monitor_indexes_interval = env("VECTOR_STORE_MONITOR_INDEXES_INTERVAL")
         .ok()
         .map(|v| v.parse_duration())
@@ -1044,6 +1054,26 @@ mod tests {
                 .to_string()
                 .contains("Unable to parse VECTOR_STORE_DISKANN_BACKEND")
         );
+    }
+
+    #[tokio::test]
+    async fn load_config_cdc_fetch_concurrency() {
+        let config = load_config(mock_env(HashMap::new())).await.unwrap();
+        assert!(config.cdc_fetch_concurrency.is_none());
+
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_CDC_FETCH_CONCURRENCY",
+            "48".into(),
+        )]));
+        let config = load_config(env).await.unwrap();
+        assert_eq!(config.cdc_fetch_concurrency, NonZeroUsize::new(48));
+
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_CDC_FETCH_CONCURRENCY",
+            "0".into(),
+        )]));
+        let err = load_config(env).await.unwrap_err().to_string();
+        assert!(err.contains("Unable to parse VECTOR_STORE_CDC_FETCH_CONCURRENCY"));
     }
 
     #[tokio::test]
