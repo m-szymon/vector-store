@@ -8780,6 +8780,11 @@ mod tests {
         let think = Duration::from_millis(env("BUILD_THINK_MS", 0));
         let class = std::env::var("BUILD_CLASS").unwrap_or_else(|_| "background".into());
         worker::BACKGROUND_OFF.store(class == "indexing", Relaxed);
+        // BUILD_HOP=each: a hand-over to the worker's thread for each background task.
+        worker::BACKGROUND_HOP_OFF.store(
+            std::env::var("BUILD_HOP").is_ok_and(|hop| hop == "each"),
+            Relaxed,
+        );
         // BUILD_CAP=off: as many background tasks at once as there are workers.
         worker::BACKGROUND_CAP_OFF.store(
             std::env::var("BUILD_CAP").is_ok_and(|cap| cap == "off"),
