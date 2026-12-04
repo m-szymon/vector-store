@@ -427,3 +427,74 @@ async fn pattern_back_to_back_updates_keep_one_latest_document_per_row() {
         }
     }
 }
+
+/// A change of an ordering column alone moves the row in the index's order, and a null written
+/// to it takes the row out, as a change of the text would.
+#[tokio::test]
+async fn pattern_change_of_the_ordering_column_alone_moves_the_row() {
+    crate::enable_tracing();
+
+    // A row as a scan returns it: the key, the text and the ordering column, each of the two
+    // with the time it was written at.
+    let row = |pk: i32, rating: Option<i32>, rating_at: i64| vector_store::DbRow {
+        columns: [
+            Some(CqlValue::Int(pk)),
+            Some(CqlValue::Text(format!("fox {pk}"))),
+            Some(CqlValue::BigInt(10)),
+            rating.map(CqlValue::Int),
+            Some(CqlValue::BigInt(rating_at)),
+        ]
+        .into_iter()
+        .map(|value| value.map(vector_store::DbValue::Value))
+        .collect(),
+    };
+    let scan = db_basic::make_range_scan_fn([
+        row(1, Some(1), 10),
+        row(2, Some(2), 10),
+        row(3, Some(3), 10),
+        // The text of both rows is as it was.
+        row(1, Some(9), 20),
+        row(2, None, 20),
+    ]);
+
+    let (run, index, _db) = setup_pattern_store(
+        ["pk".into()],
+        1,
+        [
+            ("pk".to_string().into(), NativeType::Int),
+            ("content".to_string().into(), NativeType::Text),
+            ("rating".to_string().into(), NativeType::Int),
+        ],
+        scan,
+        IndexOptionsPattern {
+            order_by: "rating".parse().unwrap(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (client, _server, _config_tx) = run.await;
+    let keyspace_name = index.keyspace_name.clone().into();
+    let index_name = index.index_name.clone().into();
+
+    wait_for(
+        || async {
+            client
+                .index_status(&keyspace_name, &index_name)
+                .await
+                .is_ok_and(|status| status.status == IndexStatus::Serving && status.count == 2)
+        },
+        "Waiting for the pattern index to serve the two rows left",
+    )
+    .await;
+
+    let page = client
+        .like_page(
+            &keyspace_name,
+            &index_name,
+            "%fox%".into(),
+            NonZeroUsize::new(10).unwrap().into(),
+            None,
+        )
+        .await;
+    assert_eq!(page.primary_keys.get(&"pk".into()).unwrap(), &[3, 1]);
+}

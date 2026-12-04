@@ -216,6 +216,13 @@ The sort column must be immutable in practice (`register_time` is; `nickname` is
 sort column moves documents between ranges on every change, which is correct but multiplies
 compaction work.
 
+A change of an ordering column alone reaches the index because the table names those columns as
+ones the index places a row by (`Table::with_placing_columns`): a row whose text is no newer than
+the one kept is indexed again if one of them has a new value. Until 2026-12-04 only a newer text
+did that, so `UPDATE t SET register_time = ...` left the document where its old value put it, and
+a null written to the column left the row in the index. A row whose text is older than the one
+kept is still passed by, whatever it says of the ordering column: its text is not the current one.
+
 `segments` is a create-time decision: changing it later needs a rebuild.
 
 ## CQL surface
