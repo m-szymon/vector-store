@@ -1362,6 +1362,39 @@ four ticks later. No AWS run has shown such a pause; the indexes there ended wit
 of one cut to repair. An index is kept in memory, so a restart is a build by full scan, and
 no hold goes on across it.
 
+**Where the last cut falls, and a repair during the hold (2026-12-04).** Two AWS runs of
+the load alone (plan `aws_fetch_config`, the series on upstream's `1262d358`, vector-store
+`34e3641b`), with the readers' own limit of row fetches and with 48
+(`VECTOR_STORE_CDC_FETCH_CONCURRENCY`); the index in the table's order:
+
+| run | row fetches at once | caught up after the load | in order after that | cuts at | rows sent back |
+| --- | --- | --- | --- | --- | --- |
+| `b9e5b2b6` | 12 | 651 s | 108 s | 0.46M, 3.71M rows | 3.71M |
+| `02a28250` | 48 | 318 s | 351 s | 0.10M, 0.93M, 7.41M rows | 7.41M |
+
+Four times the fetches read the table 45% faster (112,000 rows a second for 77,000, three
+indexes; ScyllaDB's reactors 40-50% busy and the index node at 2.4-2.8 of its 4 CPUs in
+both), and the index was in order 669 s after the load for 759 s: what the faster reading
+gave, the repair took. That is the cuts, not the pace. A cut has room for eight times the
+rows there are and sends every row written so far to the fresh tier, so the last one falls
+anywhere between an eighth of the load and all of it: at 37% of it in one run and 74% in the
+other. And the rows it sent back wait for the index to catch up.
+
+Tried, and not taken: the repair going on while lagging changes are held
+(`BUILD_LAG_REPAIR=on`), on one index of 10M rows sent 40,000 a second as a reader bound by
+its fetches sends them (`BUILD_PACE`; two runs each, `lagrepair_bench.sh`):
+
+| repair | searchable in | in order after that | rows rewritten | steps |
+| --- | --- | --- | --- | --- |
+| once the index has caught up | 259.7 s, 259.7 s | 67.8 s, 67.8 s | 4.75M, 4.75M | 511, 511 |
+| during the hold | 250.3 s, 250.3 s | 55.1 s, 54.2 s | 19.0M, 18.6M | 927, 875 |
+
+In order 7% sooner for four times the rows written. A step moves the fresh rows of a range
+into parts that fit the rows there are; the rows still to come overfill them, and they are
+split again, as a repair during a full scan did. To place a row once, a step during the hold
+would have to move the rows a cut sent back into the stretches of that cut, which are sized
+for the rows to come: not built.
+
 **What a repair's step costs: the deletes (2026-12-02).** On AWS the repair after that load
 moved 14,500 rows a step and took a second for each, whatever was left to move. Traced
 locally (`BUILD_REPAIR=trace`, 10M rows through CDC, one index, 4 CPUs), a step of 14,500
