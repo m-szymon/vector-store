@@ -308,6 +308,11 @@ const STRETCH_MERGE_SEGMENTS: usize = 8;
 #[cfg(test)]
 static BUILD_PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A benchmark test's switch: while lagging changes are held by stretch the repair goes on, moving
+/// the rows a cut of the stretches sent back to the fresh tier.
+#[cfg(test)]
+static REPAIR_WHILE_HELD: AtomicBool = AtomicBool::new(false);
+
 /// A benchmark test's switch: lagging changes written as they came, as before.
 #[cfg(test)]
 static LAGGING_PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1911,6 +1916,9 @@ impl PatternBackend {
             GATE_TICKS[0].fetch_add(1, Relaxed);
             GATE_TICKS[1].fetch_add(u64::from(lagging), Relaxed);
         }
+        #[cfg(test)]
+        let lagging =
+            lagging && !(REPAIR_WHILE_HELD.load(Relaxed) && state.held_by_stretch.load(Relaxed));
         if !repair_due(idle, scanning || lagging, fresh_rows, overfull) {
             return;
         }
@@ -8820,6 +8828,14 @@ mod tests {
             std::env::var("BUILD_STRETCH").is_ok_and(|stretch| stretch == "off"),
             Relaxed,
         );
+        // BUILD_LAG_REPAIR=on: the repair goes on while lagging changes are held by stretch.
+        REPAIR_WHILE_HELD.store(
+            std::env::var("BUILD_LAG_REPAIR").is_ok_and(|repair| repair == "on"),
+            Relaxed,
+        );
+        // BUILD_PACE: the rows sent a second to each index, as a reader of CDC bound by its
+        // fetches of the rows sends them; 0 for as fast as the index takes them.
+        let pace: u64 = env("BUILD_PACE", 0);
         // BUILD_SOURCE=cdc: the rows come as changes read from CDC a minute after they were
         // written, a load the index lags behind, and not as rows of a full scan.
         let from_cdc = std::env::var("BUILD_SOURCE").is_ok_and(|source| source == "cdc");
@@ -9081,7 +9097,12 @@ mod tests {
                 let order = build_order.clone();
                 let histogram = lag_histogram.clone();
                 tokio::spawn(async move {
+                    let pacing = Instant::now();
                     for (sent, &primary) in order.iter().enumerate() {
+                        if pace > 0 && sent % 500 == 0 {
+                            let due = Duration::from_micros(sent as u64 * 1_000_000 / pace);
+                            tokio::time::sleep(due.saturating_sub(pacing.elapsed())).await;
+                        }
                         let (tx, _rx) = mpsc::channel(1);
                         let guard = if from_cdc {
                             let written = std::time::SystemTime::now()
