@@ -252,8 +252,8 @@ struct PatternBackend {
     /// The rows of the ordered tier, as the last tick counted them: what a lagging change
     /// brings the writer (`build_row`).
     ordered_rows: AtomicU64,
-    /// The index's `placed_epoch` as the last tick's work found it: see `sync_epoch`.
-    epoch: AtomicU64,
+    /// The index's `placed_floor` as the last tick's work found it: see `sync_epoch`.
+    floor: AtomicU64,
     /// Set while a tick's work on this index -- learning the layout, a step of the rewrite -- is
     /// running, so that the next tick does not queue more behind it. See `TickWork`.
     tick_running: AtomicBool,
@@ -1226,7 +1226,7 @@ impl PatternBackend {
         // A copy: `columns_for` takes the column cache's lock, which `prune_columns` holds while
         // it would take this one.
         let adopted = self.adopted.lock().unwrap().clone();
-        let epoch = self.epoch.load(Relaxed);
+        let floor = self.floor.load(Relaxed);
         searcher
             .segment_readers()
             .iter()
@@ -1237,7 +1237,7 @@ impl PatternBackend {
                     min: columns.layout_min,
                     max: columns.layout_max,
                     id: segment.segment_id(),
-                    ordered: columns.placed >= epoch || adopted.contains(&segment.segment_id()),
+                    ordered: columns.placed >= floor || adopted.contains(&segment.segment_id()),
                 }),
                 Err(err) => {
                     warn!(
@@ -1246,6 +1246,19 @@ impl PatternBackend {
                     );
                     None
                 }
+            })
+            .collect()
+    }
+
+    /// The epoch each of `searcher`'s segments was placed at, the lowest of its documents'.
+    fn placed_at(&self, searcher: &tantivy::Searcher) -> HashMap<SegmentId, u64> {
+        let mut opened = 0;
+        searcher
+            .segment_readers()
+            .iter()
+            .filter_map(|segment| {
+                let columns = self.columns_for(segment, &mut opened).ok()?;
+                Some((segment.segment_id(), columns.placed))
             })
             .collect()
     }
@@ -1711,7 +1724,7 @@ impl PatternBackend {
         // While lagging changes are held by stretch nothing is adopted: a segment alone in its
         // part of the order now is from before the stretches were cut, and the ones written
         // by stretch will lie across it.
-        let lagging = self.ticks_since_lag.load(Relaxed) < LAG_QUIET_TICKS;
+        let lagging = self.ticks_since_lag.load(Relaxed) < LAG_QUIET_TICKS || state.holds_rows();
         if !(lagging && state.held_by_stretch.load(Relaxed)) {
             self.adopt(&mut pieces);
         }
@@ -1727,13 +1740,35 @@ impl PatternBackend {
             && (lagging
                 || self.scan_rows.load(Relaxed)
                 || self.ticks_since_scan.load(Relaxed) < SCAN_QUIET_TICKS);
+        //
+        // The segments of lagging changes merge with those of their own cut alone: a later
+        // cut leaves the documents of the last few placed, and a segment merged from two
+        // cuts' would go with the earlier. The ones of a cut before the last get no more
+        // rows, and merge as soon as there are two.
         let runs = if building {
             let tiers = ordered_tier(&pieces);
             let cap = u64::from(max_docs.get());
-            clusters(&pieces, &tiers)
+            let placed = self.placed_at(&searcher);
+            let epoch = state.placed_epoch.load(Relaxed);
+            let mut epochs: Vec<u64> = placed.values().copied().collect();
+            epochs.sort_unstable();
+            epochs.dedup();
+            epochs
                 .into_iter()
-                .filter(|cluster| {
-                    cluster.docs <= cap && cluster.ids.len() >= STRETCH_MERGE_SEGMENTS
+                .flat_map(|at| {
+                    let of_epoch: Vec<bool> = pieces
+                        .iter()
+                        .zip(&tiers)
+                        .map(|(piece, &ordered)| ordered && placed.get(&piece.id) == Some(&at))
+                        .collect();
+                    let enough = if at < epoch {
+                        2
+                    } else {
+                        STRETCH_MERGE_SEGMENTS
+                    };
+                    clusters(&pieces, &of_epoch)
+                        .into_iter()
+                        .filter(move |cluster| cluster.docs <= cap && cluster.ids.len() >= enough)
                 })
                 .map(|cluster| (cluster.ids, true))
                 .chain(runs.into_iter().filter(|(_, ordered)| !ordered))
@@ -1799,13 +1834,14 @@ impl PatternBackend {
             .store(running || self.repair.pending.load(Relaxed), Relaxed);
     }
 
-    /// Takes over the index's `placed_epoch`. When it has gone up -- the stretches of lagging
-    /// changes were cut (`tantivy::Stretches::cut_open`) -- every segment so far is out of the
-    /// ordered tier: the adopted ones, and what the merges of ordered segments still running
-    /// will produce.
+    /// Takes over the index's `placed_floor`. When it has gone up -- the stretches of lagging
+    /// changes were cut (`tantivy::Stretches::cut_open`), and the rows have outgrown the
+    /// stretches of an earlier cut -- the segments marked with less are out of the ordered
+    /// tier, and so are the adopted ones, and what the merges of ordered segments still
+    /// running will produce.
     fn sync_epoch(&self, state: &PatternIndexState) {
-        let epoch = state.placed_epoch.load(Relaxed);
-        if self.epoch.swap(epoch, Relaxed) != epoch {
+        let floor = state.placed_floor.load(Relaxed);
+        if self.floor.swap(floor, Relaxed) != floor {
             self.merging.lock().unwrap().demote();
             self.adopted.lock().unwrap().clear();
         }
@@ -1882,7 +1918,8 @@ impl PatternBackend {
             None => self.ticks_since_lag.load(Relaxed).saturating_add(1),
         };
         self.ticks_since_lag.store(since_lag, Relaxed);
-        let lagging = since_lag < LAG_QUIET_TICKS;
+        // Rows held by stretch still to be written are a lag too, whatever the ticks say.
+        let lagging = since_lag < LAG_QUIET_TICKS || state.holds_rows();
         self.sync_epoch(state);
         let pieces = self.geometry(&state.reader.searcher());
         let ordered = ordered_tier(&pieces);
@@ -2389,7 +2426,7 @@ fn new_index(
         cdc_changes: AtomicU64::new(0),
         ticks_since_lag: AtomicU32::new(LAG_QUIET_TICKS),
         ordered_rows: AtomicU64::new(0),
-        epoch: AtomicU64::new(1),
+        floor: AtomicU64::new(1),
         tick_running: AtomicBool::new(false),
         merging: Mutex::new(MergesInFlight::default()),
         options: options.clone(),
