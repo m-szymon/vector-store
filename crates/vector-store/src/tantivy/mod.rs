@@ -260,6 +260,8 @@ struct Stretches {
     /// The lowest key of each stretch but the first; empty until cut, and while it is, the
     /// rows wait in one bucket.
     bounds: Vec<CommitKey>,
+    /// For lagging changes: the epoch of the cut that made each of `bounds`.
+    bound_epochs: Vec<u64>,
     /// Whether the stretches are cut, and the rows held at which to try.
     cut: bool,
     cut_at: usize,
@@ -329,6 +331,7 @@ impl Stretches {
             stretch_rows: stretch_rows.max(1),
             placed,
             bounds: Vec::new(),
+            bound_epochs: Vec::new(),
             cut: false,
             cut_at: STRETCH_SAMPLE_ROWS,
             plain: false,
@@ -443,8 +446,10 @@ impl Stretches {
         open.cut_due = total.saturating_mul(OPEN_GROWTH - 1).max(1);
         self.sample.sort_unstable();
         let sample = &self.sample;
-        let cut_into = |keys: &[CommitKey], parts: usize, bounds: &mut Vec<CommitKey>| {
-            bounds.extend((1..parts).map(|part| keys[part * keys.len() / parts].clone()));
+        // Each bound with the epoch of the cut that made it: this one's, or as it was.
+        let epoch = self.epoch + 1;
+        let cut_into = |keys: &[CommitKey], parts: usize, bounds: &mut Vec<(CommitKey, u64)>| {
+            bounds.extend((1..parts).map(|part| (keys[part * keys.len() / parts].clone(), epoch)));
         };
         let mut bounds = Vec::with_capacity(count);
         if self.cut {
@@ -459,13 +464,22 @@ impl Stretches {
                 let keys = &sample[from..to];
                 let parts = (keys.len() * count + sample.len() / 2) / sample.len();
                 cut_into(keys, parts.min(keys.len()), &mut bounds);
-                bounds.extend(self.bounds.get(stretch).cloned());
+                if let Some(bound) = self.bounds.get(stretch) {
+                    bounds.push((bound.clone(), self.bound_epochs[stretch]));
+                }
                 from = to;
             }
         } else {
             cut_into(sample, count, &mut bounds);
         }
-        bounds.dedup();
+        // Of two bounds at one key, the earlier cut's is the one kept.
+        bounds.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 = kept.1.min(later.1);
+            }
+            same
+        });
         if self.cut && bounds.len() == self.bounds.len() {
             // As many stretches as the sample can bound already: the cut would only unplace
             // documents. The stretches the rows outgrow from here on are the repair's.
@@ -477,9 +491,9 @@ impl Stretches {
             .flat_map(|bucket| bucket.drain(..))
             .flatten()
             .collect();
-        self.bounds = bounds;
+        (self.bounds, self.bound_epochs) = bounds.into_iter().unzip();
         self.cut = true;
-        self.epoch += 1;
+        self.epoch = epoch;
         if open.first == 0 {
             open.first = self.epoch;
         }
@@ -564,13 +578,19 @@ impl Stretches {
         let Some(bucket) = bucket else {
             return Vec::new();
         };
-        let mut held: Vec<HeldRow> = std::mem::take(&mut self.buckets[bucket])
-            .into_iter()
+        self.take_buckets(bucket, bucket)
+    }
+
+    /// The rows of the stretches `from..=to`, in the order of their keys.
+    fn take_buckets(&mut self, from: usize, to: usize) -> Vec<HeldRow> {
+        let mut held: Vec<HeldRow> = self.buckets[from..=to]
+            .iter_mut()
+            .flat_map(std::mem::take)
             .flatten()
             .collect();
         for row in &held {
             if let Some(places) = self.at.get_mut(&row.1) {
-                places.retain(|place| place.0 as usize != bucket);
+                places.retain(|place| !(from..=to).contains(&(place.0 as usize)));
                 if places.is_empty() {
                     self.at.remove(&row.1);
                 }
@@ -579,6 +599,38 @@ impl Stretches {
         self.rows -= held.len();
         held.sort_by(|a, b| a.0.cmp(&b.0));
         held
+    }
+
+    /// The rows left when the changes have ended, a commit's worth, in the order of their
+    /// keys, and the epoch to mark them with: those of the first stretch that holds any, and
+    /// for lagging changes those of every stretch that lies with it in one stretch of the
+    /// earliest cut still placed (`floor`).
+    ///
+    /// A stretch a commit took 29 s to write what a load of 10M rows still held when it
+    /// ended, 500 stretches of some thousand rows. The stretches of one stretch of that cut
+    /// are one cluster, and merge into one segment once the load has ended: written
+    /// together they are that segment's rows from the start, a quarter of the commits.
+    /// They are marked with that cut's epoch, as wide as they lie; should the load go on
+    /// after all and be cut again, they are unplaced with that cut's documents.
+    fn take_last(&mut self) -> (Vec<HeldRow>, u64) {
+        let Some(bucket) = self.buckets.iter().position(|bucket| !bucket.is_empty()) else {
+            return (Vec::new(), self.epoch);
+        };
+        if self.open.is_none() || self.bound_epochs.len() != self.bounds.len() {
+            return (self.take_buckets(bucket, bucket), self.epoch);
+        }
+        // Bucket `i` lies between bounds `i - 1` and `i`.
+        let floor = self.floor;
+        let kept = |bound: &u64| *bound <= floor;
+        let from = self.bound_epochs[..bucket]
+            .iter()
+            .rposition(kept)
+            .map_or(0, |bound| bound + 1);
+        let to = self.bound_epochs[bucket..]
+            .iter()
+            .position(kept)
+            .map_or(self.bounds.len(), |bound| bucket + bound);
+        (self.take_buckets(from, to), self.floor)
     }
 }
 
@@ -800,8 +852,11 @@ impl Writer {
             return;
         };
         let placed = stretches.placed;
-        let epoch = stretches.epoch;
-        let held = stretches.take(first);
+        let (held, epoch) = if first {
+            stretches.take_last()
+        } else {
+            (stretches.take(false), stretches.epoch)
+        };
         let groups = (held.len() / HELD_GROUP_DOCS).clamp(1, self.threads);
         let size = held.len().div_ceil(groups).max(1);
         let mut group = Vec::with_capacity(size);
@@ -2402,6 +2457,44 @@ mod tests {
             );
             assert!(after.0.is_sorted(), "the bounds in order");
         }
+
+        // What is held when the changes end is written a stretch of the earliest cut still
+        // placed at a time, the stretches of the last cut that lie in it together, and
+        // marked with that cut's epoch.
+        let kept: Vec<CommitKey> = stretches
+            .bounds
+            .iter()
+            .zip(&stretches.bound_epochs)
+            .filter(|&(_, &epoch)| epoch <= stretches.floor)
+            .map(|(bound, _)| bound.clone())
+            .collect();
+        assert_eq!(kept, cuts[2].0, "the bounds of the cut of epoch 10");
+        let bounds = stretches.bounds.clone();
+        let held = stretches.rows;
+        let mut taken = 0;
+        for stretch in 0..=kept.len() {
+            let (rows, epoch) = stretches.take_last();
+            assert_eq!(epoch, 10);
+            assert!(
+                rows.is_sorted_by(|a, b| a.0 <= b.0),
+                "in the order of the keys"
+            );
+            let within = |key: &CommitKey| kept.partition_point(|bound| bound <= key);
+            assert!(rows.iter().all(|row| within(&row.0) == stretch));
+            let mut last_cut: Vec<usize> = rows
+                .iter()
+                .map(|row| bounds.partition_point(|bound| *bound <= row.0))
+                .collect();
+            last_cut.dedup();
+            assert!(
+                (3..=5).contains(&last_cut.len()),
+                "{} stretches of the last cut written together",
+                last_cut.len()
+            );
+            taken += rows.len();
+        }
+        assert_eq!(taken, held);
+        assert_eq!(stretches.rows, 0);
     }
 
     /// The rows of a build, which come in no order, are held and written a stretch of the

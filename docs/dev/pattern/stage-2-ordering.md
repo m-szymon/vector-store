@@ -1439,6 +1439,21 @@ repair saved. The index ends with more and smaller segments (a stretch of the ea
 kept ends between half full and full), which ordered merges fold afterwards. Not measured on
 AWS.
 
+So the rows held when the changes end are written a stretch of the earliest cut kept a
+commit (`Stretches::take_last`): the stretches of the last cut that lie in it, four of them,
+are one cluster and merge into one segment anyway, and written together they are that
+segment's rows from the start. They are marked with that cut's epoch, as wide as they lie:
+should the load go on after all and be cut again, they are unplaced one cut sooner than
+the rows written while it went on. The same loads, one run each:
+
+| rows | searchable in | in order after that | both | rows written again | segments |
+| --- | --- | --- | --- | --- | --- |
+| 6M | 160.5 s | 20.9 s | 181 s | 0.78M | 64 |
+| 10M | 266.0 s | 32.5 s | 299 s | 1.57M | 118 |
+
+Searchable 6 s after the cuts as they were at 10M, and in order 29 s sooner (9%); at 6M,
+65 s sooner (26%). The repair is shorter too: it waits for fewer merges.
+
 It also showed a tick between two gates. The repair and the adoption of segments wait five
 ticks without a lagging change, and so does the writer before it writes the rows still held;
 when the repair's tick came first, a segment alone in the index was adopted as it lay, every
