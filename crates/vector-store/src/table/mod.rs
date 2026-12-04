@@ -298,6 +298,11 @@ struct Index {
 
     filtering_columns: Arc<[ColumnName]>,
 
+    /// Stored columns whose value is a part of what the index keeps for a row, so that a change
+    /// of one alone has the row indexed again. A pattern index's ordering columns are: it keeps
+    /// their values with the row's document and places the document by them.
+    placing_columns: Arc<[ColumnName]>,
+
     /// Timestamps of the last vector update
     values_timestamps: ColumnVecChunks<PrimaryId, ChunkTimestamps>,
 }
@@ -339,6 +344,7 @@ impl Index {
             values_timestamps: ColumnVecChunks::new(ChunkTimestamps::new(target_columns.len())),
             target_columns,
             filtering_columns,
+            placing_columns: Arc::new([]),
         }
     }
 
@@ -354,6 +360,7 @@ impl Index {
             values_timestamps: ColumnVecChunks::new(ChunkTimestamps::new(target_columns.len())),
             target_columns,
             filtering_columns,
+            placing_columns: Arc::new([]),
             data: IndexData::Local {
                 nonpk_partition_key_columns: partition_key_columns
                     .iter()
@@ -524,6 +531,15 @@ impl Table {
         table.reserve_primary_ids()?;
         table.reserve_partition_ids()?;
         Ok(table)
+    }
+
+    /// Names the stored columns that the index keeps a row's values of: a change of one alone
+    /// then has the row indexed again, as a change of the indexed column has.
+    pub(crate) fn with_placing_columns(mut self, columns: Arc<[ColumnName]>) -> Self {
+        for index in self.indexes.values_mut() {
+            index.placing_columns = Arc::clone(&columns);
+        }
+        self
     }
 
     /// Normalize clustering key columns of a primary key for BTreeMap lookups.
@@ -892,6 +908,7 @@ fn update_index(
     index: &mut Index,
     mut values: Option<SplittingValues>,
     mut timestamps: NonemptyBox<Timestamped<()>>,
+    is_placed_anew: bool,
 ) -> anyhow::Result<Vec<Operation>> {
     let mut operations = vec![];
 
@@ -905,8 +922,12 @@ fn update_index(
 
     let cur_epoch = values_timestamps.epoch();
     let mut compare_timestamps = compare_timestamps(&values_timestamps, timestamps.as_slice())?;
+    // A row as new as the one kept is indexed again only if what the index keeps of it beside
+    // the value has changed: its partition, or a column the index places it by. The value came
+    // with the row, so it is the one kept.
     if !compare_timestamps.is_newer_timestamp
-        && (!compare_timestamps.is_same_timestamp || !processing_partition.is_changing_partitions())
+        && (!compare_timestamps.is_same_timestamp
+            || !(processing_partition.is_changing_partitions() || is_placed_anew))
     {
         return Ok(operations);
     }
@@ -1052,6 +1073,15 @@ impl TableModify for Table {
             filtering,
         } = split_values_filtering(values)?;
 
+        let placed_by = |columns: &BTreeMap<ColumnName, Column>| {
+            index
+                .placing_columns
+                .iter()
+                .map(|name| columns.get(name)?.get(primary_id, &self.primary_keys))
+                .collect_vec()
+        };
+        let placed_before = placed_by(&self.columns);
+
         update_columns(
             primary_id,
             &mut self.columns,
@@ -1061,6 +1091,8 @@ impl TableModify for Table {
             filtering,
         )?;
 
+        let is_placed_anew = placed_before != placed_by(&self.columns);
+
         let processing_partition = index.data.get_partition_key(
             index_id,
             primary_id,
@@ -1068,7 +1100,14 @@ impl TableModify for Table {
             &self.columns,
         )?;
 
-        update_index(primary_id, processing_partition, index, values, timestamps)
+        update_index(
+            primary_id,
+            processing_partition,
+            index,
+            values,
+            timestamps,
+            is_placed_anew,
+        )
     }
 
     #[hotpath::measure]
@@ -1121,6 +1160,7 @@ impl TableModify for Table {
             index,
             None,
             NonemptyBox::new([Timestamped::new_tombstone(timestamp)]).unwrap(),
+            false,
         )
     }
 }
@@ -1684,6 +1724,99 @@ mod tests {
                 assert_eq!(partition_id33, partition_id31);
             }
         }
+    }
+
+    #[test]
+    fn a_change_of_a_placing_column_alone_has_the_row_indexed_again() {
+        let index_key = IndexKey::new(&"ks".into(), &"idx".into());
+        let new_table = || {
+            Table::new(
+                index_key.clone(),
+                NonemptyArc::new(["pk"]).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
+                None,
+                NonemptyArc::new(["name"]).unwrap(),
+                Arc::new(["rating".into()]),
+                Arc::new(
+                    [
+                        ("pk".into(), NativeType::Int),
+                        ("rating".into(), NativeType::Int),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            )
+            .unwrap()
+        };
+        let row = |name_at: u64, rating_at: u64, rating: Option<i32>| {
+            NonemptyBox::<Timestamped<DbIndexedValue>>::new([
+                Timestamped::new(
+                    Timestamp::from_millis(name_at),
+                    Some(DbIndexedValue::Document(format!("name at {name_at}"))),
+                ),
+                Timestamped::new(
+                    Timestamp::from_millis(rating_at),
+                    rating.map(CqlValue::Int).map(DbIndexedValue::Filtering),
+                ),
+            ])
+            .unwrap()
+        };
+        let upsert = |table: &mut Table, values| {
+            table
+                .upsert(&index_key, [CqlValue::Int(1)].into(), values)
+                .unwrap()
+        };
+        let added = |operations: &[Operation]| match operations {
+            [Operation::AddDocument { primary_id, .. }] => *primary_id,
+            other => panic!("expected one added document, got {other:?}"),
+        };
+        // The document is taken out under its old id and added under a new one, with the text
+        // the row came with.
+        let moved = |operations: &[Operation], from: PrimaryId| match operations {
+            [
+                Operation::RemoveBeforeAddValue { primary_id, .. },
+                Operation::AddDocument {
+                    primary_id: to,
+                    document,
+                    is_update: true,
+                    ..
+                },
+            ] => {
+                assert_eq!(*primary_id, from);
+                assert_ne!(*to, from);
+                assert_eq!(document, "name at 100");
+                *to
+            }
+            other => panic!("expected a removed and an added document, got {other:?}"),
+        };
+
+        let mut table = new_table().with_placing_columns(Arc::new(["rating".into()]));
+        let first = added(&upsert(&mut table, row(100, 100, Some(5))));
+
+        // The same row again, as a scan and the change log both deliver it.
+        assert!(upsert(&mut table, row(100, 100, Some(5))).is_empty());
+        // The column written again with the value it had.
+        assert!(upsert(&mut table, row(100, 150, Some(5))).is_empty());
+
+        // The column alone changed.
+        let second = moved(&upsert(&mut table, row(100, 200, Some(9))), first);
+        // An older write of the column changes nothing.
+        assert!(upsert(&mut table, row(100, 180, Some(7))).is_empty());
+        // The column alone set to null: the index is given the row again, and finds no value.
+        let third = moved(&upsert(&mut table, row(100, 300, None)), second);
+        // And set again.
+        moved(&upsert(&mut table, row(100, 400, Some(3))), third);
+
+        // A row older than the one kept is not indexed, whatever it says of the column: its
+        // text is not the one kept.
+        let mut table = new_table().with_placing_columns(Arc::new(["rating".into()]));
+        added(&upsert(&mut table, row(100, 100, Some(5))));
+        assert!(upsert(&mut table, row(50, 200, Some(9))).is_empty());
+
+        // A column the index does not place rows by is only stored.
+        let mut table = new_table();
+        added(&upsert(&mut table, row(100, 100, Some(5))));
+        assert!(upsert(&mut table, row(100, 200, Some(9))).is_empty());
     }
 
     #[test]
