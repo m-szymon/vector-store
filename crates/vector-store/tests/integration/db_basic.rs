@@ -720,6 +720,18 @@ fn options_from_metadata(metadata: &IndexMetadata) -> BTreeMap<String, String> {
                 "max_gram".to_string(),
                 pattern.max_gram.as_ref().to_string(),
             );
+            let order_by = pattern
+                .order_by
+                .columns()
+                .iter()
+                .map(|column| {
+                    let direction = if column.descending { "DESC" } else { "ASC" };
+                    format!("\"{}\" {direction}", column.name)
+                })
+                .join(", ");
+            if !order_by.is_empty() {
+                options.insert("order_by".to_string(), order_by);
+            }
         }
     }
     options

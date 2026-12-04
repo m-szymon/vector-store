@@ -235,6 +235,18 @@ fn build_table(
     // Must match the columns db_index.rs/db_cdc actually fetch a value for,
     // or Table::new()'s column list goes out of sync with update_columns().
     let filtering_columns: Arc<[_]> = metadata.ingested_value_columns().cloned().collect();
+    // A pattern index keeps a row's ordering values with its document. Those of the primary key
+    // never change.
+    let placing_columns: Arc<[_]> = metadata
+        .kind
+        .as_pattern()
+        .map(|options| options.order_by.columns())
+        .unwrap_or_default()
+        .iter()
+        .map(|column| &column.name)
+        .filter(|name| !metadata.primary_key_columns.contains(name))
+        .cloned()
+        .collect();
     Table::new(
         key.clone(),
         metadata.primary_key_columns.clone(),
@@ -244,6 +256,7 @@ fn build_table(
         filtering_columns,
         table_columns,
     )
+    .map(|table| table.with_placing_columns(placing_columns))
 }
 
 async fn add_index(
