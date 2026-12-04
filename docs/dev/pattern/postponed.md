@@ -114,8 +114,8 @@ commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
   written again (it was between an eighth and all: 37% and 74% of 10M in two AWS runs on
   2026-12-03; since 2026-12-04 a cut keeps the bounds and the documents of the two before
   it, "Cuts that keep the bounds of the ones before" in `stage-2-ordering.md`, measured
-  locally, not on AWS); the rows held when a load ends are written a stretch a commit, 19 s
-  for a load of 10M; a repair step over a narrow stretch samples the whole fresh tier; the held rows are
+  locally, not on AWS); the rows held when a load ends are written a stretch of the earliest cut kept a
+  commit, 16 s for a load of 10M; a repair step over a narrow stretch samples the whole fresh tier; the held rows are
   not counted against the memory limit; a lag that hovers around 3 s ends the hold and
   starts it again (a pause of under five ticks no longer does). Also left as before: a build in token order with ordering columns, whose
   rows come in no order of the columns. Run against a real scan once, on one node with 600,000
