@@ -10,7 +10,6 @@ use crate::db_basic::Index;
 use crate::db_basic::RangeScanFn;
 use crate::db_basic::TOKEN_MIN;
 use crate::db_basic::Table;
-use crate::wait_for;
 use httpapi::IndexOptions;
 use httpapi::IndexStatus;
 use httpapi::PatternIndexOptions;
@@ -25,6 +24,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 use vector_store::ColumnName;
 use vector_store::Config;
@@ -35,6 +35,26 @@ use vector_store::IndexMetadata;
 use vector_store::IndexOptionsPattern;
 use vector_store::NonemptyArc;
 use vector_store::NonemptyIteratorExt;
+
+/// Waits for `condition` as `crate::wait_for` does, for longer.
+///
+/// A pattern index holds the rows of a build until a commit's tick finds that none came since
+/// the tick before, so the smallest build is served two ticks after its scan began, where
+/// other indexes are after one. With the second or two it takes to see the index, that is
+/// four of the five seconds `crate::wait_for` gives, and tests run beside others ran out of them.
+async fn wait_for<F, Fut>(mut condition: F, msg: &str)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !condition().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Timeout on: {msg}"))
+}
 
 fn pattern_index_metadata(
     primary_key_columns: impl IntoIterator<Item = ColumnName>,
