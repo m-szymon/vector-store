@@ -1402,6 +1402,50 @@ split again, as a repair during a full scan did. To place a row once, a step dur
 would have to move the rows a cut sent back into the stretches of that cut, which are sized
 for the rows to come: not built.
 
+**Cuts that keep the bounds of the ones before (2026-12-04).** A cut for eight times the
+rows unplaced every document written before it, so what a load wrote twice was whatever it
+had written by its last cut: an eighth of it or all of it, as the cut fell. Now the rows are
+cut again each time they have doubled (`OPEN_GROWTH`), every stretch into two, its bounds
+kept, and still for eight times the rows there are (`OPEN_ROOM`): as many stretches as
+before, and as many rows held. A stretch of a cut then holds the stretches of the later
+cuts whole, and it has room for the rows until the third cut after its own. So a cut leaves
+the documents of the two cuts before it placed (`OPEN_KEPT_CUTS`, `Index::placed_floor`)
+and unplaces only the ones written before those. Example, a load of 10M rows cut at 1.25M,
+2.5M, 5M: the rows written before 1.25M are written again; the ones written between 1.25M
+and 5M stay, each in a stretch that ends with a quarter to a half of what a segment may
+hold of them beside the later rows. The last cut falls between half the load and all of
+it, so an eighth to a quarter of the load is written twice.
+
+While the load goes on, the segments of a cut merge only with those of their own cut: a
+segment merged from two cuts' would be unplaced with the earlier. Once it has ended, the
+segments of a stretch of the earliest cut kept are one cluster and merge into one segment.
+
+One index loaded through CDC at 40,000 rows a second, 4 CPUs, one run each
+(`nested_bench.sh`; the 10M run of the cuts as they were is `lagrepair_bench.sh`'s):
+
+| rows | cuts | searchable in | in order after that | both | rows written again | segments |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3M | for eight times the rows | 80.7 s | 17.5 s | 98 s | 0.58M | 32 |
+| 3M | kept bounds | 84.6 s | 15.9 s | 101 s | 0.39M | 32 |
+| 6M | for eight times the rows | 159.8 s | 86.7 s | 247 s | 4.74M | 43 |
+| 6M | kept bounds | 165.1 s | 22.3 s | 187 s | 0.78M | 64 |
+| 10M | for eight times the rows | 259.7 s | 67.8 s | 328 s | 4.75M | 84 |
+| 10M | kept bounds | 279.1 s | 48.4 s | 328 s | 1.59M | 115 |
+
+13% to 16% of the rows written again where it was 19% to 79%. What it costs: the last cut
+is nearer the load's end, so more stretches hold rows when it ends, each written by a commit
+of its own, and the rows are searchable 4 s to 19 s later; at 10M that takes back what the
+repair saved. The index ends with more and smaller segments (a stretch of the earliest cut
+kept ends between half full and full), which ordered merges fold afterwards. Not measured on
+AWS.
+
+It also showed a tick between two gates. The repair and the adoption of segments wait five
+ticks without a lagging change, and so does the writer before it writes the rows still held;
+when the repair's tick came first, a segment alone in the index was adopted as it lay, every
+stretch written a tick later lay across it, and the cluster they made, the whole index, was
+written again. The index now says whether rows are still held (`Index::rows_held`), and
+neither happens until they are written.
+
 **What a repair's step costs: the deletes (2026-12-02).** On AWS the repair after that load
 moved 14,500 rows a step and took a second for each, whatever was left to move. Traced
 locally (`BUILD_REPAIR=trace`, 10M rows through CDC, one index, 4 CPUs), a step of 14,500

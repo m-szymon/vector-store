@@ -84,9 +84,18 @@ const STRETCH_SAMPLE_ROWS_EACH: usize = 16;
 /// The most stretches a build is cut into.
 const STRETCH_MAX: usize = 65_536;
 
-/// How many times the rows there are when the stretches of lagging changes are cut the cut has
-/// room for: see `Stretches::cut_open`.
-const OPEN_GROWTH: usize = 8;
+/// How many times the rows there are when the stretches of lagging changes are cut the rows
+/// grow to before they are cut again, each stretch into as many: see `Stretches::cut_open`.
+const OPEN_GROWTH: usize = 2;
+
+/// How many cuts of lagging changes before the last leave their documents placed: a stretch of
+/// a cut holds the stretches of the later ones whole, so its documents lie in it beside
+/// theirs until the rows have outgrown it.
+const OPEN_KEPT_CUTS: u64 = 2;
+
+/// How many times the rows there are when the stretches of lagging changes are cut a stretch
+/// has room for, with the cuts that leave it one: the stretches are cut that much narrower.
+const OPEN_ROOM: usize = OPEN_GROWTH.pow(OPEN_KEPT_CUTS as u32 + 1);
 
 /// Ticks without a lagging change before the ones held are all written: as many as end a lag
 /// for the repair (`LAG_QUIET_TICKS` of the pattern index).
@@ -222,6 +231,9 @@ struct Open {
     ordered: u64,
     /// The rows taken since the last cut, and how many of them end its room.
     grown: usize,
+    /// The epoch the first cut started, 0 before it: nothing placed before that cut lies in
+    /// its stretches.
+    first: u64,
     cut_due: usize,
 }
 
@@ -265,6 +277,9 @@ struct Stretches {
     quiet_ticks: u32,
     /// What a document written by stretch is marked with: see `Index::placed_epoch`.
     epoch: u64,
+    /// The lowest epoch whose documents are still where they belong: see
+    /// `Index::placed_floor`.
+    floor: u64,
     /// Set for lagging changes, whose size is open.
     open: Option<Open>,
     /// For lagging changes: keys of the rows that came, each as likely to be here as any
@@ -307,8 +322,10 @@ impl Stretches {
             open: lagging.map(|ordered| Open {
                 ordered,
                 grown: 0,
+                first: 0,
                 cut_due: usize::MAX,
             }),
+            floor: epoch,
             stretch_rows: stretch_rows.max(1),
             placed,
             bounds: Vec::new(),
@@ -371,22 +388,28 @@ impl Stretches {
 
     /// Cuts the stretches of lagging changes, the index holding `index_rows` rows.
     ///
-    /// Nothing says how many rows a load through CDC will bring. The stretches are cut for
-    /// `OPEN_GROWTH` times the rows there are -- the index's and the held ones -- and when the
-    /// rows have grown that much, cut again, for as many times more. A stretch narrower than
-    /// its rows need costs nothing: its segments merge with their neighbours' later. One too
-    /// wide ends past the segment cap and is written again by the repair, with all its rows.
-    /// So each cut starts an epoch: the documents written before it, a stretch of the old cut
-    /// each and so several of the new, stop counting as placed, and the repair moves them,
-    /// and only them, once the index has caught up. A load of 10M rows at a cap of 200,000 is
-    /// cut at 16,000, 240,000 and 1.9M rows, and a fifth of it is written twice, where all of
-    /// it was.
+    /// Nothing says how many rows a load through CDC will bring. A stretch narrower than its
+    /// rows need costs nothing: its segments merge with their neighbours' later. One too wide
+    /// ends past the segment cap and is written again by the repair, with all its rows. So
+    /// the stretches are cut for `OPEN_ROOM` times the rows there are -- the index's and the
+    /// held ones -- and cut again each time the rows have grown `OPEN_GROWTH` times, every
+    /// stretch into as many more, its bounds kept.
     ///
-    /// The first cut does the same to the rows the index had in order before: stretches cut
-    /// anew lie across its segments. So it waits until half as many changes are held as there
-    /// were such rows, which then are a third of what there is at most; and an index with
-    /// more in order than twice `OPEN_UNCUT_ROWS` is left alone (`plain`), its lagging changes
-    /// written as they come.
+    /// Each cut starts an epoch, which the documents it writes are marked with. A stretch of
+    /// a cut holds the stretches of the later ones whole, so the documents written by the last
+    /// `OPEN_KEPT_CUTS` cuts before this one are where they belong still: such a stretch has
+    /// room for the rows until the cut after this. The ones written before those -- stretches
+    /// that the rows have outgrown -- stop counting as placed (`floor`), and the repair moves
+    /// them, and only them, once the index has caught up. The last cut of a load falls
+    /// anywhere between half of it and all of it, so between an eighth and a quarter of the
+    /// load is written twice. With one cut for eight times the rows, and every document
+    /// written before a cut unplaced by it, that was between an eighth and all of it.
+    ///
+    /// The first cut unplaces the rows the index had in order before: stretches cut anew lie
+    /// across its segments. So it waits until half as many changes are held as there were
+    /// such rows, which then are a third of what there is at most; and an index with more in
+    /// order than twice `OPEN_UNCUT_ROWS` is left alone (`plain`), its lagging changes written
+    /// as they come.
     fn cut_open(&mut self, index_rows: u64) {
         let Some(open) = &mut self.open else {
             return;
@@ -405,7 +428,7 @@ impl Stretches {
         let total = index_rows as usize + self.rows;
         // No more stretches than the sample has keys to cut them from.
         let count = total
-            .saturating_mul(OPEN_GROWTH)
+            .saturating_mul(OPEN_ROOM)
             .div_ceil(self.stretch_rows)
             .clamp(2, OPEN_SAMPLE_KEYS / STRETCH_SAMPLE_ROWS_EACH);
         if self.sample.len() < count * STRETCH_SAMPLE_ROWS_EACH {
@@ -417,20 +440,50 @@ impl Stretches {
             return;
         }
         open.grown = 0;
-        open.cut_due = (count * self.stretch_rows).saturating_sub(total).max(1);
+        open.cut_due = total.saturating_mul(OPEN_GROWTH - 1).max(1);
+        self.sample.sort_unstable();
+        let sample = &self.sample;
+        let cut_into = |keys: &[CommitKey], parts: usize, bounds: &mut Vec<CommitKey>| {
+            bounds.extend((1..parts).map(|part| keys[part * keys.len() / parts].clone()));
+        };
+        let mut bounds = Vec::with_capacity(count);
+        if self.cut {
+            // Each stretch into as many as its share of the keys asks for, its own bounds
+            // kept: a stretch of this cut then lies in one of every cut before.
+            let mut from = 0;
+            for stretch in 0..=self.bounds.len() {
+                let to = match self.bounds.get(stretch) {
+                    Some(bound) => from + sample[from..].partition_point(|key| key < bound),
+                    None => sample.len(),
+                };
+                let keys = &sample[from..to];
+                let parts = (keys.len() * count + sample.len() / 2) / sample.len();
+                cut_into(keys, parts.min(keys.len()), &mut bounds);
+                bounds.extend(self.bounds.get(stretch).cloned());
+                from = to;
+            }
+        } else {
+            cut_into(sample, count, &mut bounds);
+        }
+        bounds.dedup();
+        if self.cut && bounds.len() == self.bounds.len() {
+            // As many stretches as the sample can bound already: the cut would only unplace
+            // documents. The stretches the rows outgrow from here on are the repair's.
+            return;
+        }
         let held: Vec<HeldRow> = self
             .buckets
             .iter_mut()
             .flat_map(|bucket| bucket.drain(..))
             .flatten()
             .collect();
-        self.sample.sort_unstable();
-        self.bounds = (1..count)
-            .map(|stretch| self.sample[stretch * self.sample.len() / count].clone())
-            .collect();
-        self.bounds.dedup();
+        self.bounds = bounds;
         self.cut = true;
         self.epoch += 1;
+        if open.first == 0 {
+            open.first = self.epoch;
+        }
+        self.floor = self.epoch.saturating_sub(OPEN_KEPT_CUTS).max(open.first);
         self.buckets = (0..=self.bounds.len()).map(|_| Vec::new()).collect();
         self.at.clear();
         self.rows = 0;
@@ -552,6 +605,8 @@ pub(crate) struct Writer {
     building: bool,
     /// What a document written where it belongs is marked with: see `Index::placed_epoch`.
     placed_epoch: u64,
+    /// The lowest epoch whose documents are where they belong: see `Index::placed_floor`.
+    placed_floor: u64,
 }
 
 impl Writer {
@@ -585,6 +640,7 @@ impl Writer {
             stretches: None,
             building: false,
             placed_epoch: 1,
+            placed_floor: 1,
         })
     }
 
@@ -654,7 +710,10 @@ impl Writer {
                         .map(|segment| u64::from(segment.num_docs()))
                         .sum();
                     stretches.cut_open(index_rows);
-                    self.placed_epoch = stretches.epoch;
+                    if stretches.epoch != self.placed_epoch {
+                        self.placed_epoch = stretches.epoch;
+                        self.placed_floor = stretches.floor;
+                    }
                 }
                 if stretches.plain {
                     self.write_plain();
@@ -885,6 +944,13 @@ impl Writer {
         self.stretches
             .as_ref()
             .is_some_and(|stretches| stretches.cut)
+    }
+
+    /// Whether rows held by stretch are yet to be written.
+    fn holds_rows(&self) -> bool {
+        self.stretches
+            .as_ref()
+            .is_some_and(|stretches| stretches.cut && stretches.rows > 0)
     }
 
     /// Re-adds `docs` under fresh opstamps after deleting whatever carried their terms: the delete
@@ -1168,11 +1234,18 @@ pub(crate) struct Index<E = ()> {
     writes_waiting: AtomicU64,
     /// Whether a build's rows are held by stretch of the order: see `Stretches`.
     pub(crate) held_by_stretch: std::sync::atomic::AtomicBool,
-    /// What marks a document as written where it belongs in the order (`BuildRow::placed`):
-    /// this number or a later one. It starts at 1 and goes up when the stretches of lagging
-    /// changes are cut (`Stretches::cut_open`), which leaves the documents written by the cut
-    /// before to be placed again.
+    /// Whether some of them are yet to be written. The segments there are say nothing of
+    /// where those will lie, so until they are written nothing is adopted and nothing repaired:
+    /// the tick that ends a lag for the repair may come before the one that writes them.
+    pub(crate) rows_held: std::sync::atomic::AtomicBool,
+    /// What a document written where it belongs in the order is marked with
+    /// (`BuildRow::placed`). It starts at 1 and goes up when the stretches of lagging changes
+    /// are cut (`Stretches::cut_open`).
     pub(crate) placed_epoch: AtomicU64,
+    /// What marks a document as where it belongs still: this number or a later one. A cut
+    /// leaves the documents of the few cuts before it placed, and the ones written before
+    /// those to be placed again.
+    pub(crate) placed_floor: AtomicU64,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
     pub(crate) state: E,
@@ -1231,7 +1304,9 @@ impl<E> Index<E> {
             changes: Mutex::new(VecDeque::new()),
             writes_waiting: AtomicU64::new(0),
             held_by_stretch: std::sync::atomic::AtomicBool::new(false),
+            rows_held: std::sync::atomic::AtomicBool::new(false),
             placed_epoch: AtomicU64::new(1),
+            placed_floor: AtomicU64::new(1),
             reader,
             schema,
             state,
@@ -1341,8 +1416,11 @@ impl<E> Index<E> {
                     if build.is_some() {
                         self.held_by_stretch
                             .store(writer.holds_by_stretch(), Ordering::Relaxed);
+                        self.rows_held.store(writer.holds_rows(), Ordering::Relaxed);
                         self.placed_epoch
                             .store(writer.placed_epoch, Ordering::Relaxed);
+                        self.placed_floor
+                            .store(writer.placed_floor, Ordering::Relaxed);
                     }
                     pending >= commit_threshold
                 }
@@ -1368,6 +1446,7 @@ impl<E> Index<E> {
                         if tick {
                             self.held_by_stretch
                                 .store(writer.holds_by_stretch(), Ordering::Relaxed);
+                            self.rows_held.store(writer.holds_rows(), Ordering::Relaxed);
                         }
                         self.reader
                             .drop_guards_when_searchable(commit_opstamp, guards)
@@ -2243,7 +2322,7 @@ mod tests {
             if stretches.open_cut_due() {
                 stretches.cut_open(written);
                 cuts += 1;
-                if cuts == 2 {
+                if cuts == 4 {
                     break;
                 }
             }
@@ -2259,6 +2338,70 @@ mod tests {
             "{below} of {} bounds in the lower half",
             stretches.bounds.len()
         );
+    }
+
+    /// Each cut of lagging changes after the first splits the stretches there are and keeps
+    /// their bounds, so a stretch of a cut lies in one stretch of every cut before; and it
+    /// leaves the documents of the two cuts before it placed, never those from before the
+    /// first.
+    #[test]
+    fn a_cut_of_lagging_changes_keeps_the_bounds_and_the_documents_of_the_cuts_before() {
+        let mut stretches = Stretches::new(4096, Field::from_field_id(0), 7, Some(0));
+        let mut dice = 0x9E37_79B9_7F4A_7C15u64;
+        let mut written = 0;
+        let mut cuts: Vec<(Vec<CommitKey>, u64, u64, u64)> = Vec::new();
+        for id in 0u64.. {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            stretches.add((
+                Box::new([dice % 1_000_000]),
+                PrimaryId::from(id),
+                0,
+                TantivyDocument::default(),
+                AsyncInProgress::none(),
+            ));
+            if id % 512 == 0 && stretches.cut {
+                written += stretches.take(false).len() as u64;
+            }
+            if stretches.open_cut_due() {
+                let epoch = stretches.epoch;
+                stretches.cut_open(written);
+                if stretches.epoch != epoch {
+                    cuts.push((
+                        stretches.bounds.clone(),
+                        stretches.epoch,
+                        stretches.floor,
+                        written + stretches.rows as u64,
+                    ));
+                    if cuts.len() == 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        // The epoch it was made with was 7: the first cut starts the eighth.
+        let epochs: Vec<u64> = cuts.iter().map(|cut| cut.1).collect();
+        assert_eq!(epochs, [8, 9, 10, 11, 12]);
+        let floors: Vec<u64> = cuts.iter().map(|cut| cut.2).collect();
+        assert_eq!(floors, [8, 8, 8, 9, 10]);
+        for pair in cuts.windows(2) {
+            let (before, after) = (&pair[0], &pair[1]);
+            assert!(
+                before.0.iter().all(|bound| after.0.contains(bound)),
+                "the bounds of the cut at {} rows are kept at {}",
+                before.3,
+                after.3
+            );
+            // Twice the rows, and twice the stretches, give or take the rounding.
+            assert!(after.3 >= before.3 * 2, "{} then {}", before.3, after.3);
+            let (fewer, more) = (before.0.len() + 1, after.0.len() + 1);
+            assert!(
+                more * 10 >= fewer * 18 && more * 10 <= fewer * 22,
+                "{fewer} stretches cut into {more}"
+            );
+            assert!(after.0.is_sorted(), "the bounds in order");
+        }
     }
 
     /// The rows of a build, which come in no order, are held and written a stretch of the
