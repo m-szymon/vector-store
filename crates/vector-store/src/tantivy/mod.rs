@@ -759,6 +759,7 @@ impl Writer {
         mut threads: SemaphorePermit<'static>,
         hot: bool,
         merge_policy: Option<fn() -> Box<dyn MergePolicy>>,
+        merge_threads: Option<usize>,
     ) -> anyhow::Result<Self> {
         // In a test a writer has one thread, whatever the budget: what a commit's segments
         // look like depends on how many wrote them.
@@ -774,7 +775,7 @@ impl Writer {
                 threads.merge(extra);
             }
         }
-        let merge_threads = if threads.num_permits() >= 4 { 2 } else { 1 };
+        let merge_threads = merge_threads.unwrap_or(if threads.num_permits() >= 4 { 2 } else { 1 });
         // A benchmark test's switch: another number of merge threads.
         #[cfg(test)]
         let merge_threads = match MERGE_THREADS.load(Ordering::Relaxed) {
@@ -1462,6 +1463,9 @@ pub(crate) struct Index<E = ()> {
     commit_threshold: AtomicUsize,
     /// Makes the merge policy of each writer of the index, in place of Tantivy's default.
     merge_policy: OnceLock<fn() -> Box<dyn MergePolicy>>,
+    /// How many merges each writer of the index runs at a time, in place of what its
+    /// indexing threads give it.
+    merge_threads: OnceLock<usize>,
     /// Whether the writer was left with uncommitted documents when it was last looked at.
     uncommitted: AtomicBool,
     /// Set by a kind of index that still needs the writer -- merges it asked for are
@@ -1567,6 +1571,7 @@ impl<E> Index<E> {
             opened: AtomicBool::new(false),
             commit_threshold: AtomicUsize::new(MAX_UNCOMMITTED_THRESHOLD),
             merge_policy: OnceLock::new(),
+            merge_threads: OnceLock::new(),
             uncommitted: AtomicBool::new(false),
             keep_writer: AtomicBool::new(false),
             held_by_stretch: AtomicBool::new(false),
@@ -1588,6 +1593,13 @@ impl<E> Index<E> {
     /// called before the index is written.
     pub(crate) fn set_merge_policy(&self, policy: fn() -> Box<dyn MergePolicy>) {
         _ = self.merge_policy.set(policy);
+    }
+
+    /// Sets how many merges each writer of the index runs at a time: for an index that asks
+    /// for its merges itself, many small ones at once. To be called before the index is
+    /// written.
+    pub(crate) fn set_merge_threads(&self, threads: usize) {
+        _ = self.merge_threads.set(threads);
     }
 
     /// Whether changes wait to be written or the writer holds uncommitted documents, or None
@@ -1665,6 +1677,7 @@ impl<E> Index<E> {
         writer: &mut Writer,
         mutations: Vec<Mutation<E>>,
         tick: bool,
+        last: bool,
         commit_threshold: usize,
     ) {
         for mutation in mutations {
@@ -1705,7 +1718,7 @@ impl<E> Index<E> {
         // and can give its thread way.
         if tick && writer.has_uncommitted_docs() {
             self.commit(writer, true);
-        } else if !tick && writer.uncommitted_docs() > 0 {
+        } else if last && !tick && writer.uncommitted_docs() > 0 {
             self.commit(writer, false);
         }
         self.note(writer);
@@ -1828,7 +1841,15 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
             let index = Arc::clone(&index);
             move || {
                 let merge_policy = index.merge_policy.get().copied();
-                Writer::new(&index.index, threads, thread, hot, merge_policy)
+                let merge_threads = index.merge_threads.get().copied();
+                Writer::new(
+                    &index.index,
+                    threads,
+                    thread,
+                    hot,
+                    merge_policy,
+                    merge_threads,
+                )
             }
         });
         let mut writer = match created.await.unwrap_or_else(|err| Err(err.into())) {
@@ -1843,13 +1864,23 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
         writer.set_hold(mem::take(&mut *index.hold.lock().unwrap()));
 
         loop {
-            let (mutations, tick) = {
+            let (mutations, tick, more) = {
                 let mut session = index.session.lock().unwrap();
                 session.state = WriteSessionState::Running;
-                let mutations = mem::take(&mut session.mutations);
-                let tick = mem::take(&mut session.ticked);
+                #[cfg(test)]
+                let chunk = APPLY_CHUNK.load(Ordering::Relaxed);
+                #[cfg(not(test))]
+                let chunk = usize::MAX;
+                let rest = match session.mutations.len() > chunk {
+                    true => session.mutations.split_off(chunk),
+                    false => Vec::new(),
+                };
+                let mutations = mem::replace(&mut session.mutations, rest);
+                let more = !session.mutations.is_empty();
+                // The tick's commit comes with the last of the buffer.
+                let tick = !more && mem::take(&mut session.ticked);
                 session.busy = !mutations.is_empty() || tick;
-                (mutations, tick)
+                (mutations, tick, more)
             };
             index.drained.notify_one();
             if !mutations.is_empty() || (tick && writer.has_uncommitted_docs()) {
@@ -1870,7 +1901,7 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                     .spawn_write_blocking(background, {
                         let index = Arc::clone(&index);
                         move || {
-                            index.apply(&mut writer, mutations, tick, commit_threshold);
+                            index.apply(&mut writer, mutations, tick, !more, commit_threshold);
                             _ = done_tx.send(writer);
                         }
                     })
@@ -1880,6 +1911,9 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                     return;
                 };
                 writer = written;
+            }
+            if more {
+                continue;
             }
 
             let loan = {
@@ -2022,6 +2056,11 @@ pub(crate) static RELOAD_INDEXING: std::sync::atomic::AtomicBool =
 /// A benchmark test's switch: the threads a writer indexes with, when not zero.
 #[cfg(test)]
 pub(crate) static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// BUILD_CHUNK, a benchmark test's switch: the most changes of the buffer a write session
+/// applies as one task of the pool.
+#[cfg(test)]
+pub(crate) static APPLY_CHUNK: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// BUILD_MERGE_THREADS, a benchmark test's switch: the merge threads of each writer.
 #[cfg(test)]

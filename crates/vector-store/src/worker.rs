@@ -432,6 +432,11 @@ pub(crate) static TRACE: Mutex<Option<Vec<Traced>>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) type Traced = (Instant, TaskClass, Duration, Duration);
 
+/// The least a task waited or ran to be in `TRACE`.
+#[cfg(test)]
+pub(crate) static TRACE_MIN_MICROS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(2000);
+
 #[cfg(test)]
 pub(crate) static BACKGROUND_CAP_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -813,7 +818,8 @@ pub(crate) fn with_scheduling(scheduling: watch::Receiver<Scheduling>) -> Sender
                         .saturating_sub(Duration::from_nanos(more_busy.swap(0, Ordering::Relaxed)));
                     STATS.record(class, queue_wait, own);
                     #[cfg(test)]
-                    if queue_wait.max(busy) >= Duration::from_millis(2)
+                    if queue_wait.max(busy)
+                        >= Duration::from_micros(TRACE_MIN_MICROS.load(Ordering::Relaxed))
                         && let Some(trace) = TRACE.lock().unwrap().as_mut()
                     {
                         trace.push((started, class, queue_wait, busy));
