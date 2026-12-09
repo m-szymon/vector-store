@@ -8853,9 +8853,13 @@ mod tests {
             Relaxed,
         );
         // BUILD_CAP_IS, BUILD_WRITER_THREADS: the cap on background tasks and the threads of
-        // each writer, when given.
+        // each writer, when given. BUILD_BUDGET: the indexing threads the writers share, with
+        // which a writer made for a full buffer takes several, as on a node of that many
+        // workers; without it a writer has one. BUILD_MERGE_THREADS: each writer's.
         worker::BACKGROUND_CAP_IS.store(env("BUILD_CAP_IS", 0), Relaxed);
         crate::tantivy::WRITER_THREADS.store(env("BUILD_WRITER_THREADS", 0), Relaxed);
+        crate::tantivy::BENCH_INDEXING_THREADS.store(env("BUILD_BUDGET", 0), Relaxed);
+        crate::tantivy::MERGE_THREADS.store(env("BUILD_MERGE_THREADS", 0), Relaxed);
         // BUILD_STRETCH=off: the builds' rows written as they came, as before.
         BUILD_PLAIN.store(
             std::env::var("BUILD_STRETCH").is_ok_and(|stretch| stretch == "off"),
