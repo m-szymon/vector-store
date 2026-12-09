@@ -3,6 +3,13 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+/// The unit tests run on the allocator of the service (`main.rs`): the benchmarks among them
+/// time searches beside writes, and on the system's allocator a search that follows a burst of
+/// frees pays for it in its own allocations.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod alternator;
 mod async_in_progress;
 mod config_manager;
