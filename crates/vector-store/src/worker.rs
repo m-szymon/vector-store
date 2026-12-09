@@ -35,10 +35,14 @@
 //! queued behind it for as long as the policy would pick a background task next, up to
 //! [`BACKGROUND_HOP`]: one hand-over for all of them.
 //!
-//! Work that runs on a thread of its own -- the repair of a pattern index, which holds its
-//! writer for most of a second at a time -- takes a
-//! [`Place`] among the background tasks for as long as it runs: a worker lends it in the turn
-//! of a background task and waits until it is given back.
+//! Work that runs on a thread of its own takes a [`Place`] in its class for as long as it runs:
+//! a worker lends it in the turn of a task of that class and waits until it is given back. The
+//! repair of a pattern index does, which holds its writer for most of a second at a time, and
+//! so does the flush of an index's buffered changes (`tantivy::write_session`). A flush builds
+//! a document for each change, thousands at a time, and Tantivy's threads free them later,
+//! many at once; the thread that allocated them pays for those frees in its next allocations.
+//! On a worker's thread that was the next search: beside the writes of another index the
+//! median search took 1.1 ms, and 0.56 ms with the flushes on threads of their own.
 //!
 //! The policy can change while the node runs: the workers read [`Scheduling`] from a watch
 //! channel for every task they take.
@@ -140,8 +144,8 @@ pub(crate) enum Worker {
 /// A worker's place in the pool, held by work that runs on a thread of its own: the worker that
 /// lent it runs nothing until this is dropped, and the time counts as its class's. For work that
 /// is not a task of the pool -- a repair holds its index's writer for most of a second at a
-/// time, on its own thread -- but still has to wait its turn among the classes and count into
-/// their shares.
+/// time, on its own thread, and a flush allocates what other threads free -- but still has to
+/// wait its turn among the classes and count into their shares.
 pub(crate) struct Place(#[allow(dead_code)] oneshot::Sender<()>);
 
 impl Worker {
@@ -177,6 +181,10 @@ pub(crate) trait WorkerExt {
     /// while it holds it: see [`Place`]. Blocks, so not for a thread of the runtime. `None`: the
     /// pool is gone.
     fn take_background_place(&self) -> Option<Place>;
+    /// Waits for a place among the tasks of a write of an index, for a write that runs on a
+    /// thread of its own while it holds it: among the background tasks for one of a full
+    /// scan, among the indexing ones otherwise. `None`: the pool is gone.
+    async fn take_write_place(&self, background: bool) -> Option<Place>;
     async fn spawn_async<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
     where
         Fut: Future<Output = ()> + Send + 'static;
@@ -236,6 +244,24 @@ impl WorkerExt for Sender<Worker> {
         })
         .ok()?;
         lent_rx.blocking_recv().ok()
+    }
+
+    async fn take_write_place(&self, background: bool) -> Option<Place> {
+        // A benchmark test's switch: the writes of a full scan as indexing, as without the class.
+        #[cfg(test)]
+        let background = background && !BACKGROUND_OFF.load(Ordering::Relaxed);
+        let class = match background {
+            true => TaskClass::Background,
+            false => TaskClass::Indexing,
+        };
+        let (lent_tx, lent_rx) = oneshot::channel();
+        self.send(Worker::Lend {
+            class,
+            lent: lent_tx,
+        })
+        .await
+        .ok()?;
+        lent_rx.await.ok()
     }
 
     #[hotpath::measure]
@@ -1106,6 +1132,27 @@ mod tests {
         let sent = [Background, Background, Search, Indexing, Search];
         let ran = run_order(scheduling, &sent).await;
         assert_eq!(&ran[3..], &[Background, Background], "{ran:?}");
+    }
+
+    /// A write's place that is not a full scan's is lent in the turn of an indexing task, and
+    /// its worker runs nothing else until it is given back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_write_place_keeps_its_worker_until_given_back() {
+        let worker = with_scheduling(watch::channel(Scheduling::default()).1);
+        let place = worker.take_write_place(false).await.unwrap();
+        let (ran_tx, ran_rx) = async_channel::unbounded();
+        worker
+            .spawn_blocking(move || ran_tx.try_send(()).unwrap())
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(ran_rx.is_empty(), "ran beside a place on the only worker");
+        let (_, indexing, _, _) = STATS.snapshot()[TaskClass::Indexing.index()];
+        drop(place);
+        let ran = tokio::time::timeout(Duration::from_secs(5), ran_rx.recv()).await;
+        ran.unwrap().unwrap();
+        // The place counted as a task of its class.
+        let (_, after, _, _) = STATS.snapshot()[TaskClass::Indexing.index()];
+        assert!(after > indexing);
     }
 
     /// A place is lent in the turn of a background task, after a search queued behind it, and
