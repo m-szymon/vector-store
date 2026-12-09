@@ -8871,6 +8871,10 @@ mod tests {
         crate::tantivy::BENCH_INDEXING_THREADS.store(env("BUILD_BUDGET", 0), Relaxed);
         crate::tantivy::MERGE_THREADS.store(env("BUILD_MERGE_THREADS", 0), Relaxed);
         crate::tantivy::APPLY_CHUNK.store(env("BUILD_CHUNK", u64::MAX) as usize, Relaxed);
+        crate::tantivy::APPLY_ON_WORKER.store(
+            std::env::var("BUILD_APPLY").is_ok_and(|v| v == "worker"),
+            Relaxed,
+        );
         // BUILD_STRETCH=off: the builds' rows written as they came, as before.
         BUILD_PLAIN.store(
             std::env::var("BUILD_STRETCH").is_ok_and(|stretch| stretch == "off"),

@@ -1671,7 +1671,7 @@ impl<E> Index<E> {
 
     /// Applies `mutations` in order, committing whenever the uncommitted documents reach
     /// `commit_threshold` and at the end, there as a tick's commit with `tick`. Their
-    /// documents are built here, on the worker.
+    /// documents are built here, on the thread of the flush.
     fn apply(
         &self,
         writer: &mut Writer,
@@ -1783,8 +1783,9 @@ impl<E: Send + Sync + 'static> Index<E> {
 /// while the writer lives, so the writer stays until nothing is left to merge, nothing is
 /// uncommitted or held, and the index does not ask to keep it (`Index::keep_writer`). When
 /// other sessions wait for a thread, the turn ends after a commit instead, once the merges
-/// of the writer are done, so that the sessions take turns. Only the flushes run
-/// on the worker; the session itself waits without blocking a worker thread.
+/// of the writer are done, so that the sessions take turns. Only the flushes take a
+/// worker's turn, each on a thread of its own in the worker's place; the session itself
+/// waits without blocking a worker thread.
 ///
 /// Between two flushes the session lends the writer to a caller of `Index::lock_writer`,
 /// one at a time, with the buffer applied before each.
@@ -1897,15 +1898,29 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
                     false => mutations.iter().all(Mutation::is_fullscan),
                 };
                 let (done_tx, done_rx) = oneshot::channel();
-                worker
-                    .spawn_write_blocking(background, {
-                        let index = Arc::clone(&index);
-                        move || {
-                            index.apply(&mut writer, mutations, tick, !more, commit_threshold);
-                            _ = done_tx.send(writer);
-                        }
-                    })
-                    .await;
+                let task = {
+                    let index = Arc::clone(&index);
+                    move || {
+                        index.apply(&mut writer, mutations, tick, !more, commit_threshold);
+                        _ = done_tx.send(writer);
+                    }
+                };
+                // BUILD_APPLY=worker, a benchmark test's switch: on the worker's thread.
+                #[cfg(test)]
+                let on_worker = APPLY_ON_WORKER.load(Ordering::Relaxed);
+                #[cfg(not(test))]
+                let on_worker = false;
+                if on_worker {
+                    worker.spawn_write_blocking(background, task).await;
+                } else {
+                    // On a thread of its own, in a worker's place: see `worker::Place`. With
+                    // the pool gone there is no turn to wait for.
+                    let place = worker.take_write_place(background).await;
+                    tokio::task::spawn_blocking(move || {
+                        task();
+                        drop(place);
+                    });
+                }
                 let Ok(written) = done_rx.await else {
                     end(&index);
                     return;
@@ -2062,6 +2077,10 @@ pub(crate) static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static APPLY_CHUNK: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// BUILD_APPLY=worker, a benchmark test's switch: a flush runs on its worker's thread.
+#[cfg(test)]
+pub(crate) static APPLY_ON_WORKER: AtomicBool = AtomicBool::new(false);
+
 /// BUILD_MERGE_THREADS, a benchmark test's switch: the merge threads of each writer.
 #[cfg(test)]
 pub(crate) static MERGE_THREADS: AtomicU64 = AtomicU64::new(0);
@@ -2094,7 +2113,7 @@ fn create_term(schema: &Schema, primary_id: PrimaryId) -> tantivy::Term {
     tantivy::Term::from_field_u64(primary_id_field, u64::from(primary_id))
 }
 
-/// Builds the document of a row, on the worker, with the index the document goes to.
+/// Builds the document of a row, on the thread of the flush, with the index the document goes to.
 type MakeDoc<E> = Box<dyn FnOnce(&Index<E>) -> TantivyDocument + Send>;
 
 enum Mutation<E> {
@@ -2229,7 +2248,7 @@ where
     }
 
     /// Adds the document `make_doc` builds, for an index whose documents carry more than the
-    /// text. It runs on the worker, with the index the document goes to. With a `commit_key`
+    /// text. It runs on the thread of the flush, with the index the document goes to. With a `commit_key`
     /// the documents of a commit are written in the order of their keys.
     pub(crate) async fn add_document_with(
         &mut self,
