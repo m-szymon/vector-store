@@ -289,6 +289,11 @@ const LOAD_FRESH_ROWS: u64 = 400_000;
 /// lock wait for one range at a time whatever the cap. At a 1M cap a split moved up to two caps
 /// of rows in one hold.
 const REPAIR_LOCK_ROWS: usize = 50_000;
+/// The merges a writer of the index runs at a time. The tick asks for a merge of each
+/// stretch that has segments enough, many small ones at once after a load, and the repair
+/// waits for the ones running: with one at a time the repair of a late load of 6M rows took
+/// 32 s for 21 s.
+const MERGE_THREADS: usize = 4;
 /// Ticks without a row of a full scan before the scan counts as ended.
 const SCAN_QUIET_TICKS: u32 = 5;
 /// Ticks without a CDC change before a stream of lagging ones counts as ended. A stream that
@@ -2437,6 +2442,7 @@ fn new_index(
     let index = Index::with_state(schema, TOKENIZER_NAME, analyzer, key, worker, backend)?;
     if let Some(policy) = policy {
         index.set_merge_policy(policy);
+        index.set_merge_threads(MERGE_THREADS);
     }
     Ok(index)
 }
@@ -2792,6 +2798,9 @@ const OFF_LOCK_CHUNKS: u32 = 128;
 /// was received, handed to the pool, started on a worker and finished there.
 #[cfg(test)]
 static LIKE_TRACE: Mutex<Option<Vec<[Instant; 4]>>> = Mutex::new(None);
+/// BUILD_HOPS: every search is in `LIKE_SLOW`, not the slow ones alone.
+#[cfg(test)]
+static LIKE_ALL: AtomicBool = AtomicBool::new(false);
 /// With `LIKE_TRACE`, the searches that ran 20 ms or more on their worker, with what the
 /// kernel says of the thread meanwhile: see `thread_account`.
 #[cfg(test)]
@@ -4234,7 +4243,8 @@ pub(crate) fn new(
                                     }
                                     #[cfg(test)]
                                     if let Some(before) = account
-                                        && started.elapsed() >= Duration::from_millis(20)
+                                        && (started.elapsed() >= Duration::from_millis(20)
+                                            || LIKE_ALL.load(Relaxed))
                                     {
                                         let after = thread_account();
                                         let d = |at: usize| after[at] - before[at];
@@ -8860,6 +8870,7 @@ mod tests {
         crate::tantivy::WRITER_THREADS.store(env("BUILD_WRITER_THREADS", 0), Relaxed);
         crate::tantivy::BENCH_INDEXING_THREADS.store(env("BUILD_BUDGET", 0), Relaxed);
         crate::tantivy::MERGE_THREADS.store(env("BUILD_MERGE_THREADS", 0), Relaxed);
+        crate::tantivy::APPLY_CHUNK.store(env("BUILD_CHUNK", u64::MAX) as usize, Relaxed);
         // BUILD_STRETCH=off: the builds' rows written as they came, as before.
         BUILD_PLAIN.store(
             std::env::var("BUILD_STRETCH").is_ok_and(|stretch| stretch == "off"),
@@ -8908,7 +8919,8 @@ mod tests {
                 worker.clone(),
                 make_memory_actor(Allocate::Can),
                 COMMIT_INTERVAL,
-                MAX_UNCOMMITTED_THRESHOLD,
+                // BUILD_THRESHOLD: the uncommitted rows at which an index commits.
+                env("BUILD_THRESHOLD", MAX_UNCOMMITTED_THRESHOLD as u64) as usize,
                 None,
                 SearchBudget {
                     time: Some(DEFAULT_SEARCH_BUDGET),
@@ -8958,6 +8970,12 @@ mod tests {
         // note when they wake 5 ms late or more: a search that took long while the thread
         // slept on was kept waiting by the machine, not by anything here.
         let trace_alone = std::env::var("BUILD_TRACE").is_ok_and(|trace| trace == "alone");
+        // BUILD_HOPS, with BUILD_TRACE: every search beside the build, by the hops it made.
+        let hops = std::env::var("BUILD_HOPS").is_ok();
+        if hops {
+            worker::TRACE_MIN_MICROS.store(0, Relaxed);
+            LIKE_ALL.store(true, Relaxed);
+        }
         let late = Arc::new(Mutex::new(Vec::<(Instant, Duration, &str)>::new()));
         let slow = Arc::new(Mutex::new(Vec::<(Instant, Duration)>::new()));
         let mut tasks = Vec::new();
@@ -8976,7 +8994,7 @@ mod tests {
                     if (1..=3).contains(&at) {
                         times.lock().unwrap()[at as usize - 1].push(took);
                     }
-                    if (at == 2 || (at == 1 && trace_alone)) && took >= 5000 {
+                    if (at == 2 || (at == 1 && trace_alone)) && (took >= 5000 || hops) {
                         slow.lock().unwrap().push((clock, clock.elapsed()));
                     }
                     if !think.is_zero() {
@@ -9240,6 +9258,46 @@ mod tests {
             let from = if trace_alone { trace_from } else { started };
             let ms = |at: Instant| at.saturating_duration_since(from).as_secs_f64() * 1e3;
             let likes = LIKE_TRACE.lock().unwrap().take().unwrap_or_default();
+            if hops {
+                // The hops of each search, in microseconds: until its actor took it, until a
+                // worker's task took it from the pool (of which in the pool's queue), until
+                // its closure started on the worker's thread, while it ran, and until the
+                // client had the answer.
+                let us =
+                    |from: Instant, to: Instant| to.saturating_duration_since(from).as_micros();
+                for (at, took) in slow.lock().unwrap().iter() {
+                    let end = *at + *took;
+                    let Some(like) = likes
+                        .iter()
+                        .filter(|like| like[0] >= *at && like[3] <= end)
+                        .min_by_key(|like| (like[0] - *at) + (end - like[3]))
+                    else {
+                        continue;
+                    };
+                    let Some((taken, _, waited, busy)) = trace
+                        .iter()
+                        .filter(|(taken, class, _, _)| {
+                            *class == worker::TaskClass::Search
+                                && *taken >= *at
+                                && *taken <= like[2]
+                        })
+                        .max_by_key(|(taken, _, _, _)| *taken)
+                    else {
+                        continue;
+                    };
+                    println!(
+                        "HOPS total {} actor {} taken {} waited {} handoff {} ran {} busy {} answer {}",
+                        took.as_micros(),
+                        us(*at, like[0]),
+                        us(like[0], *taken),
+                        waited.as_micros(),
+                        us(*taken, like[2]),
+                        us(like[2], like[3]),
+                        busy.as_micros(),
+                        us(like[3], end),
+                    );
+                }
+            }
             let mut lines: Vec<(f64, String)> = trace
                 .iter()
                 .map(|(at, class, waited, ran)| {
