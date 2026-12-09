@@ -89,17 +89,21 @@ fn indexing_threads() -> &'static IndexingThreads {
     THREADS.get_or_init(|| {
         // The tests of the process share the budget, and the first of them to write would
         // size it: a runtime of one thread would leave one indexing thread to all of them.
+        // A benchmark test that sizes the budget shares it as Vector Store does.
         #[cfg(test)]
-        let size = TEST_INDEXING_THREADS;
+        let (size, single) = match BENCH_INDEXING_THREADS.load(Ordering::Relaxed) {
+            0 => (TEST_INDEXING_THREADS, true),
+            threads => (threads as usize, false),
+        };
         #[cfg(not(test))]
-        let size = perf::num_workers().into();
+        let (size, single) = (perf::num_workers().into(), false);
         IndexingThreads {
             pool: Semaphore::new(size),
             size,
             waiting: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
             wanted: Notify::new(),
-            single: cfg!(test),
+            single,
         }
     })
 }
@@ -797,6 +801,12 @@ impl Writer {
         merge_policy: Option<fn() -> Box<dyn MergePolicy>>,
     ) -> anyhow::Result<Self> {
         let merge_threads = if threads.num_permits() >= 4 { 2 } else { 1 };
+        // A benchmark test's switch: another number of merge threads.
+        #[cfg(test)]
+        let merge_threads = match MERGE_THREADS.load(Ordering::Relaxed) {
+            0 => merge_threads,
+            threads => threads as usize,
+        };
         let indexing = threads.num_permits();
         // A benchmark test's switch: another number of threads.
         #[cfg(test)]
@@ -2047,6 +2057,15 @@ pub(crate) static RELOAD_INDEXING: std::sync::atomic::AtomicBool =
 /// A benchmark test's switch: the threads a writer indexes with, when not zero.
 #[cfg(test)]
 pub(crate) static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// BUILD_MERGE_THREADS, a benchmark test's switch: the merge threads of each writer.
+#[cfg(test)]
+pub(crate) static MERGE_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// BUILD_BUDGET, a benchmark test's switch: the indexing threads the writers share, as a
+/// node with that many workers has, each writer taking its share of them. To be set before the first index of the process is written.
+#[cfg(test)]
+pub(crate) static BENCH_INDEXING_THREADS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn build_schema(text_options: TextOptions) -> Schema {
     let mut schema_builder = Schema::builder();
