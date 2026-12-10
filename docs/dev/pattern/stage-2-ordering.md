@@ -1538,6 +1538,46 @@ Two runs each, one of the last, on a machine other work was using: the searches 
 four builds are to be measured again. A live write of an index now waits behind the rows of
 a full scan queued for that index before it, the queue being one and applied in order.
 
+**On upstream's write sessions (2026-12-10).** Upstream then gave an index a writer only
+while it has something to write (#719). The changes of an index wait in a buffer; a write
+session, a task of the index, takes an indexing thread from a budget all the indexes share,
+makes a writer, flushes the buffer and commits, and lets the writer go once nothing is left
+to merge, or sooner when other sessions wait for a thread. The series sits on it. What it
+had built around a writer that lived as long as its index is built around the session:
+
+- **The writer is lent.** A repair reads the index and writes what it read back with nothing
+  written in between. It asks the session for the writer (`Index::lock_writer`): the session
+  applies the buffer, lends the writer, and applies what came meanwhile as the writer comes
+  back. At most 65,536 changes wait in the buffer; past that the reader is slowed.
+- **Held rows outlive a writer.** The rows of a commit held to be written in the order of
+  their keys, and the stretches of a build or of a late load, belong to the index. A session
+  that gives its thread way leaves them, and the next one writes them (`Hold`); the tick
+  starts a session for held rows alone.
+- **A flush has a class and a thread of its own.** A flush takes a worker's place,
+  background for the rows of a full scan and indexing otherwise, and runs on a thread of the
+  runtime's blocking pool while it holds the place: the documents it allocates are freed
+  later by Tantivy's threads, and on a worker's thread the next search paid for that (a
+  search beside a load through CDC into another index: p99 1.3 ms for 3.0-3.5).
+- **A kind of index sets the merges of its writers**: the policy, and how many run at once.
+  A pattern index runs four, for the merges the tick asks for after a load (the repair of a
+  late load of 6M rows: 21 s for 32 s).
+
+One index of 10M rows on 4 CPUs, before the move and on write sessions, by turns
+(`port_bench9.sh`; one searcher beside):
+
+| | before | on write sessions |
+| --- | --- | --- |
+| built by a full scan: searchable in | 50.4 s, 49.6 s | 49.4 s, 62.0 s |
+| its repair | 14.1 s, 14.0 s | 13.9 s, 15.5 s |
+| searches beside the build: p99 | 3.0 ms, 2.5 ms | 5.3 ms, 3.7 ms |
+| loaded through CDC: searchable in, repaired in | 262.9 s, 30.6 s | 261.8 s, 29.7 s |
+| searches beside the load: p99 | 3.1 ms | 1.8 ms |
+| most memory: full scan, CDC | 2.3 GB, 4.3 GB | 2.4 GB, 4.2 GB |
+
+84 segments either way after the full scan, none overlapping. The build of 62 s was not
+explained and did not come again. The measurements of the sections above this one are from
+before the move.
+
 **A writer's threads (2026-11-26).** A writer indexes with threads of its own, outside the
 pool. With upstream's write sessions the threads are a budget the writers of all the indexes
 share, one per worker: a writer holds one, and one made for a full buffer takes up to half of
