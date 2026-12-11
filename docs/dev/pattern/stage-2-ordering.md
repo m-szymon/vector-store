@@ -1619,6 +1619,47 @@ writes under a full query load falls towards a queue's worth every 100 ms. That 
 AWS run 5df052ac again, which the indexing class was made to stop.
 
 
+#### A run of rows in no order sets no floor of a pass (2026-12-11)
+
+A repair step that moves a few rows leaves a piece too short for a sorted run (256 rows). The
+merges leave such pieces together at the end of the stretch's segment, and there they are one
+coarse run: blocks of 256 rows in no order, each bounded by about the whole of the run. A pass
+takes its floor from the lowest key a run it has not finished may still hold. Whatever the
+pass read of the coarse run, the blocks left reached as far up as the whole run does, and
+that was the floor. The runs in order beside it then gave only the few rows over that floor,
+the page was not filled, and the next pass read four times the stretch of every run.
+
+Example: a segment of 150,000 rows in order, and 2,000 of its rows written again 50 at a
+time, each lot repaired before the next. A page of 200 of `号玩家1` read 2,541 postings where
+it had read 400, and took 394 us for about 200.
+
+A coarse run is now marked as scattered when the upper half of its blocks reaches down, and
+the lower half up, to within a quarter of its span of its own bounds. A scattered run sets no
+floor: the runs in order are read as far as the page needs, and the scattered run's blocks
+are read where they can still enter the page. And a pass no longer reads a run that cannot
+enter the page or the request's window while a run over it keeps the walk going.
+
+The same index after the change: 718 postings and 203 us. The 300 or so over a settled
+index's 400 are the scattered run itself, which stays until the stretch is written again, by
+a split at the cap.
+
+With and without by turns on one index (`MATRIX_AB=no_order`, the matrix on 2M rows, four
+states): the whole matrix takes 0.99 to 1.00 of the time without on each of the settled,
+stream and both unrepaired indexes; single cells of the unrepaired ones are up to three times
+faster, where a segment's tail was such a run. One cell came out 1.5 times slower once and
+not in four further builds, with the same postings read on both turns.
+
+The change was measured further only together with a rule that writes a stretch of many
+runs again, which was then taken out (`postponed.md`, 9). The two in the benchmark of
+searches against writes (2M rows, 16 searchers, rows written again at 5,000 and 20,000 a
+second by turns for 44 windows of 20 s): a search of `号玩家1` for a page of 200, alone after
+each window, took 198 to 344 us and read 1,568 postings at the most, where it had reached
+1,097 us and 21,057 postings. The jump in postings is this change's; how much of the time is
+the rule's was not told apart. On AWS (10M rows, 6.3M of them given a new place in the
+order, runs `39bad5dd` with the two and `46007f8d` with neither) the four query phases after
+the writes cost the index what they had before them, and what that run lost beside the
+writes is read as the rule's, this change being in how a segment is read.
+
 ### Measured at 10M names (AWS, 2026-09-27, one run, six index variants)
 
 i4i.xlarge Scylla, c8g.xlarge vector-store (4 cores), 20 rows per page, 10k queries/s offered
