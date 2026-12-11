@@ -404,7 +404,17 @@ struct Piece {
     /// Placed by a repair step (every row carries `REPAIRED_FIELD`), or adopted: see
     /// `ordered_tier`.
     ordered: bool,
+    /// How many of its runs a walk from an end of it reads together: see [`Runs::overlap`].
+    runs: u32,
 }
+
+/// The most runs a walk may have to read together in an ordered segment before a repair step
+/// writes its stretch again in the order of the keys. A step that repairs rows into a
+/// segment's stretch leaves them a run of their own, lying among the segment's, and the merge
+/// that folds them in keeps it: on a table whose rows are written again and none added the
+/// stretch never grows past the cap, and nothing else would ever write it again. A page of 200
+/// took 2.5 times as long over 58 such runs as over 3, about 6 us a run.
+const RUNS_REWRITE: u32 = 16;
 
 /// Which of `pieces` are in the ordered tier: the ones known to be, and the ones that overlap no
 /// other piece. Those are where they belong whoever placed them -- the pieces rows inserted in
@@ -439,7 +449,18 @@ struct Cluster {
     max: u128,
     docs: u64,
     deleted: u64,
+    /// The most runs a walk reads together in one of its pieces.
+    runs: u32,
     ids: Vec<SegmentId>,
+}
+
+impl Cluster {
+    /// Whether a repair step is to write the cluster's rows again: past the cap, to split it,
+    /// or with more runs lying among one another than `RUNS_REWRITE`, to leave them one after
+    /// another.
+    fn for_repair(&self, cap: u64) -> bool {
+        self.docs > cap || self.runs > RUNS_REWRITE
+    }
 }
 
 /// The clusters of the ordered pieces, ascending and disjoint.
@@ -458,6 +479,7 @@ fn clusters(pieces: &[Piece], ordered: &[bool]) -> Vec<Cluster> {
                 cluster.max = cluster.max.max(piece.max);
                 cluster.docs += u64::from(piece.docs);
                 cluster.deleted += u64::from(piece.deleted);
+                cluster.runs = cluster.runs.max(piece.runs);
                 cluster.ids.push(piece.id);
             }
             _ => clusters.push(Cluster {
@@ -465,6 +487,7 @@ fn clusters(pieces: &[Piece], ordered: &[bool]) -> Vec<Cluster> {
                 max: piece.max,
                 docs: u64::from(piece.docs),
                 deleted: u64::from(piece.deleted),
+                runs: piece.runs,
                 ids: vec![piece.id],
             }),
         }
@@ -516,7 +539,7 @@ fn merge_runs(pieces: &[Piece], cap: u32) -> Vec<(Vec<SegmentId>, bool)> {
         })
     };
     for cluster in clusters(pieces, &ordered) {
-        if cluster.docs > cap {
+        if cluster.for_repair(cap) {
             flush(&mut run, &mut run_docs, &mut run_deleted, true);
             continue;
         }
@@ -613,7 +636,7 @@ fn plan_repair(
         let fresh = (to - from) as u64 * weight;
         let overfull = (stretch % 2 == 1)
             .then(|| &clusters[stretch / 2])
-            .filter(|cluster| cluster.docs > u64::from(cap))
+            .filter(|cluster| cluster.for_repair(u64::from(cap)))
             .map_or(0, |cluster| cluster.docs);
         fresh + overfull
     };
@@ -1243,6 +1266,12 @@ impl PatternBackend {
                     max: columns.layout_max,
                     id: segment.segment_id(),
                     ordered: columns.placed >= floor || adopted.contains(&segment.segment_id()),
+                    // A segment of too many runs to keep is read whole: over any number.
+                    runs: match &columns.runs {
+                        Some(runs) => runs.overlap() as u32,
+                        None if segment.max_doc() > 0 => u32::MAX,
+                        None => 0,
+                    },
                 }),
                 Err(err) => {
                     warn!(
@@ -1553,6 +1582,8 @@ pub(crate) struct LayoutOverlap {
     /// [`Piece`]).
     pub(crate) fresh_rows: u64,
     pub(crate) fresh_segments: u64,
+    /// The most runs a walk reads together in an ordered segment: see [`Runs::overlap`].
+    pub(crate) runs_max: u32,
 }
 
 /// [`LayoutOverlap`] of `pieces`, but for the deleted rows. Empty segments are left out.
@@ -1562,6 +1593,9 @@ fn layout_overlap(pieces: &[Piece]) -> LayoutOverlap {
         if !ordered && piece.docs > 0 {
             overlap.fresh_rows += u64::from(piece.docs);
             overlap.fresh_segments += 1;
+        }
+        if ordered {
+            overlap.runs_max = overlap.runs_max.max(piece.runs);
         }
     }
     let segments: Vec<_> = pieces
@@ -1945,7 +1979,7 @@ impl PatternBackend {
             .sum();
         let overfull = clusters(&pieces, &ordered)
             .iter()
-            .any(|cluster| cluster.docs > cap);
+            .any(|cluster| cluster.for_repair(cap));
         let pending = fresh_rows > 0 || overfull;
         self.repair.pending.store(pending, Relaxed);
         if !pending {
@@ -2226,7 +2260,9 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
         read_keys(backend, segment, in_range, &mut keys)?;
     }
     let split = match &range.cluster {
-        Some(cluster) => cluster.docs + keys.len() as u64 > u64::from(cap),
+        Some(cluster) => {
+            cluster.docs + keys.len() as u64 > u64::from(cap) || cluster.runs > RUNS_REWRITE
+        }
         None => keys.len() > cap as usize,
     };
     if split && let Some(cluster) = &range.cluster {
@@ -5002,6 +5038,7 @@ mod tests {
             max,
             id: id(n),
             ordered: false,
+            runs: 0,
         }
     }
 
@@ -5242,6 +5279,32 @@ mod tests {
         let range = plan_repair(&pieces, &[], 1, 100).unwrap();
         assert_eq!((range.low, range.high), (0, 150));
         assert_eq!(range.cluster.unwrap().docs, 140);
+    }
+
+    /// An ordered cluster with more runs lying among one another than `RUNS_REWRITE` is
+    /// repaired with no fresh rows over it, and no merge takes it meanwhile; one with as many
+    /// is left.
+    #[test]
+    fn an_ordered_stretch_of_many_runs_is_repaired() {
+        let many = Piece {
+            runs: RUNS_REWRITE + 1,
+            ..ordered(60, 0, 99, 1)
+        };
+        let beside = ordered(10, 200, 299, 2);
+        let range = plan_repair(&[many, beside], &[], 1, 100).unwrap();
+        assert_eq!((range.low, range.high), (0, 99));
+        assert_eq!(range.cluster.unwrap().docs, 60);
+        assert_eq!(merge_runs(&[many, beside], 100), vec![]);
+
+        let few = Piece {
+            runs: RUNS_REWRITE,
+            ..ordered(60, 0, 99, 1)
+        };
+        assert_eq!(plan_repair(&[few, beside], &[], 1, 100), None);
+        assert_eq!(
+            merge_runs(&[few, beside], 100),
+            vec![(vec![id(1), id(2)], true)]
+        );
     }
 
     /// Runs of keys that never decrease; too many, or too short on average, and the segment is
@@ -7137,6 +7200,49 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Rows written again and none added: each repair step leaves its rows a run in the segment
+    /// of their stretch, which never grows past the cap, and once a walk would read more than
+    /// `RUNS_REWRITE` of them together a step writes the stretch again, in the order of the keys.
+    #[rstest]
+    #[timeout(Duration::from_secs(240))]
+    #[tokio::test]
+    async fn a_stretch_of_many_runs_is_written_again() {
+        let rows = 12_000u64;
+        let sender = make_sender_with_threshold(capped_options(20_000), 5000);
+        add_batch(&sender, shuffled(rows), named).await;
+        let mut stats = settled(&sender, 60, |stats| stats.overlap.fresh_rows == 0).await;
+        let (mut most, mut again) = (0, 0);
+        for round in 0..u64::from(RUNS_REWRITE) + 6 {
+            let before = stats.rewrite;
+            // Enough rows for a sorted run, from all over the stretch.
+            let ids: Vec<u64> = (0..600).map(|i| (i * 19 + round * 7) % rows + 1).collect();
+            for &id in &ids {
+                rm_doc_no_wait(&sender, id).await;
+            }
+            add_batch(&sender, ids, named).await;
+            stats = settled(&sender, 60, |stats| {
+                stats.overlap.fresh_rows == 0
+                    && stats.rewrite.steps > before.steps
+                    && stats.tantivy.num_docs == rows
+            })
+            .await;
+            most = most.max(stats.overlap.runs_max);
+            if stats.rewrite.docs_rewritten - before.docs_rewritten >= rows {
+                again += 1;
+            }
+        }
+        assert!(most <= RUNS_REWRITE, "{most} runs: {:?}", stats.overlap);
+        assert!(
+            again >= 1,
+            "the stretch was never written again: {most} runs"
+        );
+        assert_eq!(stats.overlap.depth_max, 1, "{:?}", stats.segments);
+        assert_eq!(
+            first_page(&sender, "将军", 3).await,
+            [rows as i64, rows as i64 - 1, rows as i64 - 2]
+        );
     }
 
     /// An idle index converges: no fresh rows left, and ordered segments that overlap nowhere.

@@ -1619,6 +1619,40 @@ writes under a full query load falls towards a queue's worth every 100 ms. That 
 AWS run 5df052ac again, which the indexing class was made to stop.
 
 
+#### A stretch of many runs is written again (2026-12-11)
+
+A repair step writes the fresh rows of a stretch in the order of their keys, and a merge folds
+them into the stretch's segment. There they stay a run of their own, lying among the runs the
+segment had. The one thing that wrote a segment's rows again in one order was the split of a
+stretch past the cap. On a table whose rows are written again and none added, no stretch grows
+past the cap, so its segment gained a run with every step, and a page reads a stretch of each
+run that lies among the others.
+
+Measured on 2M rows of which 100,000 at random were written again 45 times, the index left to
+settle after each round (a local benchmark, `a_query_after_rows_written_again`, 4 CPUs): the
+segment a page of 200 of `号玩家1` is read from went from 13 runs, 3 of them read together, to
+58, all read together, and the search from 197 us to 484 us, about 6 us a run. Postings read
+stayed as they were: the cost is the readers a pass makes, one a run.
+
+A piece now carries how many runs a walk from an end of it reads together
+(`Runs::overlap`), and a cluster with more than `RUNS_REWRITE` (16) is treated as one past the
+cap: no merge takes it, the repair's plan counts its rows, the index does not report itself
+settled, and a step writes its rows again in key order, with whatever fresh rows lie over it.
+
+The same 45 rounds, a page of 200, the first ten rounds and the last ten:
+
+| | search, first ten | search, last ten | runs read together, most | rows the repair wrote for each row written again |
+|---|---|---|---|---|
+| no rule | 227 us | 465 us | 58 | 1.0 |
+| more than 32 | 239 us | 335 us | 32 | 1.5 |
+| more than 16 | 233 us | 243 us | 16 | 2.3 |
+
+At 32 the search swings with the count of runs, between a rewrite and the next. 16 was kept:
+the search stays where a settled index has it, for a little over twice the repair's writing on
+a table that is only written again. A table that grows splits its stretches at the cap as
+before and seldom reaches 16 runs. The two rows with a rule were measured with the next
+section's change in place.
+
 ### Measured at 10M names (AWS, 2026-09-27, one run, six index variants)
 
 i4i.xlarge Scylla, c8g.xlarge vector-store (4 cores), 20 rows per page, 10k queries/s offered
