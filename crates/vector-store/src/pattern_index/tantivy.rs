@@ -861,6 +861,11 @@ struct Run {
     /// counts a run's rows from the end its keys are lowest at, its *positions*, so a reversed
     /// run reads like any other, from the other end of its doc ids.
     reversed: bool,
+    /// A coarse run whose rows lie in no order: half of its blocks, from either end, reach
+    /// about as far as all of them. What its blocks left unread may hold says nothing of where
+    /// the rows a page needs are, so the walk does not read the other runs by it: see
+    /// `RegionWalk::walk_runs`.
+    scattered: bool,
 }
 
 impl Run {
@@ -968,6 +973,7 @@ fn layout_runs(keys: &[u128]) -> Option<Runs> {
             max: 0,
             blocks: Some(found.blocks.len() as u32),
             reversed: keys[to - 1] < keys[from],
+            scattered: false,
         };
         let first = found.blocks.len();
         found
@@ -992,6 +998,11 @@ fn layout_runs(keys: &[u128]) -> Option<Runs> {
         }
         run.min = blocks[0].0;
         run.max = blocks[blocks.len() - 1].1;
+        // The upper half's lowest key and the lower half's highest, each within a quarter of
+        // the run's span of the run's own: rows in order leave both near the middle.
+        let (half, quarter) = (blocks.len() / 2, (run.max - run.min) / 4);
+        run.scattered = half == 0
+            || (blocks[half].0 - run.min <= quarter && run.max - blocks[half - 1].1 <= quarter);
         found.runs.push(run);
     };
     // Where the rows not yet in a run start, the sorted stretch being read, and which way its
@@ -1020,6 +1031,7 @@ fn layout_runs(keys: &[u128]) -> Option<Runs> {
                 max: first.max(last),
                 blocks: None,
                 reversed: direction.is_lt(),
+                scattered: false,
             });
             pending = doc_id;
         }
@@ -2822,6 +2834,9 @@ const OFF_WHOLE_AFTER: u32 = 16384;
 const OFF_DEFER: u32 = 65536;
 /// The sweep after a pass that met nothing does not count the candidates.
 const OFF_COUNT_SWEEP: u32 = 32768;
+/// A run of rows in no order sets a pass's floor, and a pass reads the runs that can no
+/// longer enter the page.
+const OFF_NO_ORDER: u32 = 524_288;
 /// The repair's holds of the writer without a place in the worker pool.
 const OFF_POOL_PLACE: u32 = 8192;
 /// The rows a repair moves deleted by their terms, looked for in every segment.
@@ -3440,7 +3455,16 @@ impl RegionWalk<'_> {
                 let mut floor = 0u128;
                 let mut ended = 1;
                 while let Some(&(key, index)) = unread.peek() {
-                    if key < floor {
+                    // Nor a run that can no longer enter the page or the window, while a run
+                    // over it keeps the walk going: a stretch of it, four times the last, would
+                    // be read for nothing.
+                    if key < floor
+                        || (!walk_off(OFF_NO_ORDER)
+                            && (!window.reaches(key)
+                                || page
+                                    .weakest()
+                                    .is_some_and(|weakest| key < weakest.prefix.layout_key())))
+                    {
                         break;
                     }
                     unread.pop();
@@ -3448,6 +3472,13 @@ impl RegionWalk<'_> {
                     let (from, to) = stretch(run, next[index as usize], width);
                     let ends = if forward { to == run.len() } else { from == 0 };
                     let reached = match run.blocks {
+                        // A run of rows in no order sets no floor: the blocks it has left reach
+                        // about as far as the ones read, whatever was read, and a floor that
+                        // high left the runs in order a few rows of their stretch each. A
+                        // repair step that moves a few rows leaves such a run at the end of
+                        // the segment it merges them into, and with 2,000 rows in it a page of
+                        // 200 read 2,541 postings for 400.
+                        Some(_) if run.scattered && !walk_off(OFF_NO_ORDER) => 0,
                         _ if ends && ended < spread => {
                             ended += 1;
                             0
@@ -5321,6 +5352,7 @@ mod tests {
             max,
             blocks: None,
             reversed: false,
+            scattered: false,
         };
         // Two long stretches in order: a sorted run each.
         let two = layout_runs(&keys(&[0..1500, 10..1200])).unwrap();
@@ -5351,6 +5383,7 @@ mod tests {
                     max: 2999,
                     blocks: Some(0),
                     reversed: false,
+                    scattered: false,
                 }
             ]
         );
@@ -5366,6 +5399,7 @@ mod tests {
         assert!(runs.blocks.is_sorted_by_key(|&(min, _)| min));
         assert!(runs.blocks.is_sorted_by_key(|&(_, max)| max));
         assert!(runs.blocks[3].0 < 256 && runs.blocks[0].1 > 768, "{runs:?}");
+        assert!(runs.runs[0].scattered, "{runs:?}");
         // Keys going down: a sorted run read from its other end, and a coarse one whose
         // blocks are counted from its last doc ids.
         let mut down: Vec<u128> = (0..2000u128).rev().map(|key| key + 5000).collect();
@@ -5384,6 +5418,7 @@ mod tests {
         assert_eq!(runs.runs[0].positions(1990, 2000), (0, 10));
         let coarse = runs.runs[1];
         assert!(coarse.reversed && coarse.blocks == Some(0), "{coarse:?}");
+        assert!(!coarse.scattered, "{coarse:?}");
         assert_eq!((coarse.min, coarse.max), (10_000, 10_999));
         assert_eq!(runs.blocks[0].0, 10_000);
         assert!(runs.blocks.is_sorted_by_key(|&(min, _)| min));
@@ -7245,6 +7280,63 @@ mod tests {
         );
     }
 
+    /// Rows written again a few at a time: each repair step leaves its few rows at the end of
+    /// the segment it merges them into, too few for a sorted run, and together they are a run
+    /// in no order. A page is still read from the end of the run in order, a stretch of it,
+    /// and not four times that for the floor the other run held.
+    #[rstest]
+    #[timeout(Duration::from_secs(240))]
+    #[tokio::test]
+    async fn a_page_beside_rows_in_no_order_reads_a_stretch() {
+        let rows = 12_000u64;
+        let sender = make_sender_with_threshold(capped_options(20_000), 5000);
+        add_batch(&sender, shuffled(rows), third_named).await;
+        let mut stats = settled(&sender, 60, |stats| stats.overlap.fresh_rows == 0).await;
+        let cost = |keyword: &'static str, page: usize| {
+            let sender = sender.clone();
+            async move {
+                let before = sender.stats(make_index_key()).await.unwrap().walk;
+                let ids = first_page(&sender, keyword, page).await;
+                let after = sender.stats(make_index_key()).await.unwrap().walk;
+                (ids, after.postings_scanned - before.postings_scanned)
+            }
+        };
+        let settled_costs = (cost("将军", 20).await, cost("逢三之数", 100).await);
+        for round in 0..40u64 {
+            let steps = stats.rewrite.steps;
+            let ids: Vec<u64> = (0..20)
+                .map(|i| (i * 577 + round * 131) % rows + 1)
+                .collect();
+            for &id in &ids {
+                rm_doc_no_wait(&sender, id).await;
+            }
+            add_batch(&sender, ids, third_named).await;
+            stats = settled(&sender, 60, |stats| {
+                stats.overlap.fresh_rows == 0
+                    && stats.rewrite.steps > steps
+                    && stats.tantivy.num_docs == rows
+            })
+            .await;
+        }
+        assert_eq!(stats.tantivy.segment_count, 1, "{:?}", stats.segments);
+        let costs = (cost("将军", 20).await, cost("逢三之数", 100).await);
+        // The same rows, and of the run in no order a block more than the stretch.
+        assert_eq!(costs.0.0, settled_costs.0.0);
+        assert_eq!(costs.1.0, settled_costs.1.0);
+        assert!(
+            costs.0.1 <= settled_costs.0.1 + u64::from(BLOCK_DOCS) + 64,
+            "a page of 20: {} postings for {}",
+            costs.0.1,
+            settled_costs.0.1
+        );
+        assert!(
+            costs.1.1 <= settled_costs.1.1 + u64::from(BLOCK_DOCS) + 64,
+            "a page of 100: {} postings for {}",
+            costs.1.1,
+            settled_costs.1.1
+        );
+    }
+
     /// An idle index converges: no fresh rows left, and ordered segments that overlap nowhere.
     #[rstest]
     #[timeout(Duration::from_secs(60))]
@@ -8152,6 +8244,8 @@ mod tests {
                 Ok("spread") => OFF_SPREAD,
                 // The rows of a commit written as they came, not in the order of their keys.
                 Ok("sorted_commits") => OFF_SORTED_COMMITS,
+                // A run of rows in no order sets the floor of a pass, as any run.
+                Ok("no_order") => OFF_NO_ORDER,
                 Ok(other) => panic!("MATRIX_OFF: {other}"),
                 Err(_) => 0,
             },
@@ -8368,7 +8462,9 @@ mod tests {
             ("newest", 1000, SearchWindow::default()),
         ];
         // MATRIX_KEYWORD keeps one keyword, MATRIX_SECS the time a cell may take: to profile one.
-        let ab: Vec<(&str, u32)> = if std::env::var("MATRIX_AB").is_ok() {
+        let ab: Vec<(&str, u32)> = if std::env::var("MATRIX_AB").is_ok_and(|ab| ab == "no_order") {
+            vec![("no_order", OFF_NO_ORDER)]
+        } else if std::env::var("MATRIX_AB").is_ok() {
             vec![
                 ("take", OFF_TAKE),
                 ("halving", OFF_HALVING),
