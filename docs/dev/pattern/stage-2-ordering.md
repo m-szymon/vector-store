@@ -1659,6 +1659,67 @@ the rule's was not told apart. On AWS (10M rows, 6.3M of them given a new place 
 order, runs `39bad5dd` with the two and `46007f8d` with neither) the four query phases after
 the writes cost the index what they had before them, and what that run lost beside the
 writes is read as the rule's, this change being in how a segment is read.
+#### A stretch of many runs is written again, once no fresh rows wait (2026-12-14)
+
+A repair step writes the fresh rows of a stretch in the order of their keys, and a merge folds
+them into the stretch's segment. There they stay a run of their own, lying among the runs the
+segment had. The one thing that wrote a segment's rows again in one order was the split of a
+stretch past the cap. On a table whose rows are written again and none added, no stretch grows
+past the cap, so its segment gained a run with every step, and a page reads a stretch of each
+run that lies among the others.
+
+Measured on 2M rows of which 100,000 at random were written again 45 times, the index left to
+settle after each round (a local benchmark, `a_query_after_rows_written_again`, 4 CPUs): the
+segment a page of 200 of `号玩家1` is read from went from 13 runs, 3 of them read together, to
+58, all read together, and the search from 197 us to 484 us, about 6 us a run. Postings read
+stayed as they were: the cost is the readers a pass makes, one a run.
+
+A piece carries how many runs a walk from an end of it reads together (`Runs::overlap`), and
+a cluster with more than `RUNS_REWRITE` (16) is treated as one past the cap: no merge takes
+it, the repair's plan counts its rows, the index does not report itself settled, and a step
+writes its rows again in key order.
+
+The rule as first made applied whatever else the repair had to do. The same 45 rounds, a
+page of 200, the first ten rounds and the last ten:
+
+| | search, first ten | search, last ten | runs read together, most | rows the repair wrote for each row written again |
+|---|---|---|---|---|
+| no rule | 227 us | 465 us | 58 | 1.0 |
+| more than 32 | 239 us | 335 us | 32 | 1.5 |
+| more than 16 | 233 us | 243 us | 16 | 2.3 |
+
+At 32 the search swings with the count of runs, between a rewrite and the next, so 16 was
+kept. A table that grows splits its stretches at the cap as before and seldom reaches 16
+runs.
+
+On AWS that form lost more than it gained (2026-12-11, 10M names, one index in the order of
+the sort column, 6.3M rows given a new place in the order at 5,000 a second beside the
+searches; run `39bad5dd` with the rule, `46007f8d` without, one run each):
+
+| | without | with |
+|---|---|---|
+| walk of a keyword of 2 characters, page of 20, before and after the writes | 12.4 and 24.6 us | 12.7 and 13.3 us |
+| the same, page of 200 | 57 and 65 us | 62 and 44 us |
+| a keyword of 8 characters, page of 20 | 317 and 315 us | 362 and 362 us |
+| queries a second after the writes for before, the two pages of 2 characters | -7% and -19% | -12% and -15% |
+| the keyword of 8 characters beside the writes, searches in ten minutes | 3.50M | 1.29M |
+| segments and fresh rows at the end of the writes | 89, 299,000 | 401, 835,000 |
+| rows the repair wrote for the 6.3M | 5.6M | 14.5M |
+
+The settled index is where the rule leaves it, and that is worth 12 us of a search no client
+saw. Beside the writes the repair wrote two and a half times the rows and fell behind the
+fresh ones, and a search opened three times the segments.
+
+So a stretch is now written again for its runs only while the index holds no fresh rows
+(`Cluster::for_repair`, `quiet`): with fresh rows waiting the plan, the merges and the step
+are as without the rule. Locally (2M rows, 5,000 a second written again for ten minutes
+beside 16 searchers, `DRIFT_RUNS` never, always and unset by turns) the three do not differ
+beside the writes, 2,000 to 5,800 queries a second and 210,000 to 400,000 fresh rows in
+each; this form then wrote 1.9M rows more once the writes stopped, settled in 13 s for 6 s,
+and a page of 200 took 182 us of walk for 256 us. That benchmark does not show the first
+form falling behind either (it met 10 runs at the most), so what this form does beside the
+writes of the AWS plan, and what the burst after them costs the searches there, is not
+measured.
 
 #### The document store in blocks of 4 KiB (2026-12-14)
 
