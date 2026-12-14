@@ -143,6 +143,33 @@ commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
 - A dense page of 1000 on a stream index costs about 1.5 ms in sorted-vector inserts.
 - Time order under random writes: 123 us against 89 us before, one run each, not investigated.
 
+### 9. A stretch of many runs written again
+
+- **What it did:** a repair step leaves its rows a sorted run of their own in the stretch's
+  segment, and on a table whose rows are written again and none added no stretch grows past
+  the cap, the one thing that writes a segment again in one order. A stretch whose segment
+  held more than 16 runs lying among one another was repaired as one past the cap.
+- **Code:** on the branch `pattern-index-poc-followup`, in the form that waits for the fresh
+  rows (below); it was on this branch from 2026-12-11 to 2026-12-14.
+- **Measured locally** (2M rows, 100,000 at random written again 45 times, the index left to
+  settle after each): a page of 200 went from 227 us to 465 us without the rule and from 233
+  to 243 with it, for 2.3 rows written by the repair for each row written again instead of
+  1.0.
+- **Measured on AWS** (2026-12-11, 10M names, one index in the order of the sort column,
+  6.3M rows given a new place in the order at 5,000 a second beside the searches; run
+  `39bad5dd` with the rule, `46007f8d` without): after the writes the walk of a short keyword
+  took 13 us with the rule and 25 us without, for 12 before them, and queries a second did
+  not differ. Beside the writes the repair fell behind: 401 segments and 835,000 fresh rows
+  at the end for 89 and 299,000, 14.5M rows written by the repair for 5.6M, and a keyword of
+  8 characters was answered 1.29M times in ten minutes for 3.50M.
+- **Why out:** the gain is tens of microseconds of a search on a settled index, and the cost
+  under writes is most of the search rate.
+- **Before it returns:** the form on the follow-up branch writes a stretch again for its
+  runs only while the index holds no fresh rows. Measure it on AWS with the same plan
+  (`aws_rewrite_config` of the SCT test): beside the writes it should be as without the
+  rule, and what is to be seen is the cost of the burst after the writes stop, when most
+  stretches are past 16 runs at once.
+
 ## Changed on the move onto upstream (2026-11-20)
 
 The series was moved from upstream `4dd84dfe6` onto `25c9b70`, which had gained its own `LIKE`
