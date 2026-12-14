@@ -164,11 +164,17 @@ commit written in the order of its keys" in `stage-2-ordering.md`. Left open:
   8 characters was answered 1.29M times in ten minutes for 3.50M.
 - **Why out:** the gain is tens of microseconds of a search on a settled index, and the cost
   under writes is most of the search rate.
-- **Before it returns:** the form on the follow-up branch writes a stretch again for its
-  runs only while the index holds no fresh rows. Measure it on AWS with the same plan
-  (`aws_rewrite_config` of the SCT test): beside the writes it should be as without the
-  rule, and what is to be seen is the cost of the burst after the writes stop, when most
-  stretches are past 16 runs at once.
+- **The form that waits for the fresh rows, on AWS** (2026-12-14, the same plan, run
+  `956dc0b1` on this branch at `c63319c2` with the follow-up commits, against the first half
+  of run `7b8efcbd` on `c63319c2`): beside the writes it was as without the rule, 4.12M and
+  8.12M searches in the two phases for 4.45M and 7.88M, 107 segments and 362,000 fresh rows
+  at the end for 93 and 332,000, 5.5M rows written by the repair for 5.4M. After the writes
+  the walk of a short keyword took 18 us for 22 without the rule (10 and 13 before the
+  writes), short of the first form's 13, and no query a second changed. The burst after the
+  writes made the index settle in 104 s for 41.
+- **Before it returns:** a measurement where the runs cost a search what the client can
+  see. In both forms the gain is under 10 us a search, inside what the client and ScyllaDB
+  add to a query.
 
 ## Changed on the move onto upstream (2026-11-20)
 
