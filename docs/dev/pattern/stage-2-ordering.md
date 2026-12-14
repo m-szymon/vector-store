@@ -1662,6 +1662,74 @@ order, runs `39bad5dd` with the two and `46007f8d` with neither) the four query 
 the writes cost the index what they had before them, and what that run lost beside the
 writes is read as the rule's, this change being in how a segment is read.
 
+#### The document store in blocks of 4 KiB (2026-12-14)
+
+A keyword of 8 characters common in the names is the one query under the target on AWS: 317 us
+of walk for a page of 20 on a settled index in the order of the sort column, 19 of 86 segments
+opened and 11 of them for nothing (run `46007f8d`). Measured locally on 2M names of that
+dataset with its ten keywords (a benchmark test,
+`the_cost_of_keywords_on_the_names_of_a_dataset`, with the time the walk spends opening
+segments' candidates): a keyword in 18 rows costs 184 us of walk, 49 us of it opening 15
+segments, 3 us each, and about 115 us reading 21 stored values, 5-6 us each. The values, not
+the segments, are most of it. A candidate the grams cannot decide has its stored value read;
+the store is Tantivy's, in LZ4 blocks of 16 KiB, and a keyword in few rows decompresses a
+block for each value.
+
+The block size is a setting of the index (`IndexSettings::docstore_blocksize`), and a pattern
+index now sets 4 KiB; a full-text index keeps Tantivy's. On the names, walk time:
+
+| block | a keyword in 18 rows, page of 20 | a keyword in about 100 rows, page of 200 | index |
+|---|---|---|---|
+| 16 KiB | 184 us | 633 us | 124.1 MB |
+| 4 KiB | 129 us | 323 us | +3% |
+| 2 KiB | 123 us | 284 us | +5% |
+| 1 KiB | 114 us | 260 us | +8% |
+| 512 B | 113 us | 262 us | +11% |
+| 1 KiB, not compressed | 106 us | 228 us | +31% |
+
+Smaller blocks cost where values are read one after another, a block's overhead more often.
+The matrix on a settled index of 2M rows, one binary, the block size by turns
+(`MATRIX_STORE_BLOCK`), walk time:
+
+| block | 1 row of 10,000, page of 200 | 1 row of 9, verified, page of 200 | the same, page of 1000 | a third of the rows candidates and 1 in 3000 a match, page of 200 | the whole matrix |
+|---|---|---|---|---|---|
+| 16 KiB | 2008 us | 193 us | 894 us | 139 ms | 1.29 s |
+| 4 KiB | 880 us | 214 us | 954 us | 148 ms | 1.38 s |
+| 2 KiB | 701 us | 224 us | 1006 us | 161 ms | 1.48 s |
+| 1 KiB | 628 us | 229 us | 1029 us | 162 ms | 1.51 s |
+
+4 KiB has most of the gain of a keyword in few rows, 56% of 69%, for 6 to 11% of a dense
+verified one and of the cell of false candidates, where 1 KiB costs 15 to 19%. Cells of
+20-60 us differ by up to 40% either way between the turns, the ones that read no value among
+them. The load and its settling took the same time at every size.
+
+On AWS (run `7b8efcbd`, 2026-12-14, 10M names in the order of the sort column, against run
+`46007f8d` of the commit before, the same plan), the keyword of 8 characters, walk time and
+searches in a phase of the same length:
+
+| phase | walk, 16 KiB | walk, 4 KiB | searches |
+|---|---|---|---|
+| page of 20 | 317 us | 228 us | 593k to 748k, +26% |
+| page of 200 | 1588 us | 1103 us | 141k to 176k, +25% |
+| page of 20, beside 5,000 rows a second given a new place | 438 us | 313 us | 3.50M to 4.45M, +27% |
+| page of 20, after 6.3M rows given a new place | 315 us | 230 us | 596k to 732k, +23% |
+| page of 200, after them | 1630 us | 1049 us | 137k to 149k, +8% |
+
+The keyword of 2 characters, which reads no value, is where it was. The index is 746 MB for
+726, 2.8% larger; the build, the repair's writing beside the writer and the settling after
+it (41 s) are the same.
+
+The same run with segments of up to 400,000 rows (`segment_rows`) beside the default
+200,000, the table loaded again: 44 segments for 87, the page of 20 of that keyword 187 us
+of walk for 228 and 17% more searches, 15% more beside the writer, the page of 200 894 us
+for 1103 and 8% fewer searches. The repair wrote as many rows and settled as fast. The gain
+is inside what two runs differ by, and the default stays.
+
+Tried beside it and left: grams up to 4 made no difference to these keywords on 2M names
+(they are verified either way, and every segment is opened) for 31% of the index; segments
+of up to 1M rows take two thirds off the opening, 49 to 13 us, which is the larger part only
+for the keywords in the fewest rows.
+
 ### Measured at 10M names (AWS, 2026-09-27, one run, six index variants)
 
 i4i.xlarge Scylla, c8g.xlarge vector-store (4 cores), 20 rows per page, 10k queries/s offered

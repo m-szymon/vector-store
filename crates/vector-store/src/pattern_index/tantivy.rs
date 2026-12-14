@@ -215,6 +215,19 @@ const REPAIRED_FIELD: &str = "repaired";
 const TOKENIZER_NAME: &str = "pattern_ngram";
 /// Values are short, so a single cached store block per segment covers consecutive lookups.
 const STORE_CACHE_BLOCKS: usize = 32;
+/// The size of a block of the document store before compression. A candidate the grams cannot
+/// decide has its stored value read, which decompresses the value's block, and a keyword in few
+/// rows reads a block for each: with Tantivy's blocks of 16 KiB that was 5-6 us a value and
+/// most of such a walk. Smaller blocks cost the keywords whose values are read one after
+/// another, a block's overhead more often. On 2M rows, the walk of a page of 200:
+///
+/// | block | a keyword in 1 row of 10,000 | in 1 row of 9 | index |
+/// |---|---|---|---|
+/// | 16 KiB | 2008 us | 193 us | |
+/// | 4 KiB | 880 us | 214 us | +3% |
+/// | 2 KiB | 701 us | 224 us | +5% |
+/// | 1 KiB | 628 us | 229 us | +8% |
+const STORE_BLOCK_BYTES: usize = 4096;
 
 /// What a pattern index keeps beside its Tantivy index.
 struct PatternBackend {
@@ -2451,7 +2464,19 @@ fn new_index(
     let schema = backend.build_schema();
     let analyzer = gram::build_ngram_analyzer(backend.min_gram(), backend.max_gram())?;
     let policy = backend.merge_policy();
-    let index = Index::with_state(schema, TOKENIZER_NAME, analyzer, key, worker, backend)?;
+    let settings = tantivy::IndexSettings {
+        docstore_blocksize: STORE_BLOCK_BYTES,
+        ..Default::default()
+    };
+    let index = Index::with_state(
+        schema,
+        TOKENIZER_NAME,
+        analyzer,
+        key,
+        worker,
+        backend,
+        settings,
+    )?;
     if let Some(policy) = policy {
         index.set_merge_policy(policy);
         index.set_merge_threads(MERGE_THREADS);

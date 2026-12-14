@@ -244,6 +244,7 @@ mod tests {
             &make_index_key(),
             crate::worker::new(),
             (),
+            tantivy::IndexSettings::default(),
         )
         .unwrap();
         let held = index.index.directory().acquire_lock(&META_LOCK).unwrap();
