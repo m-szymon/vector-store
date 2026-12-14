@@ -1507,7 +1507,15 @@ impl Index {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
     ) -> anyhow::Result<Self> {
-        Self::with_state(schema, tokenizer_name, tokenizer, key, worker, ())
+        Self::with_state(
+            schema,
+            tokenizer_name,
+            tokenizer,
+            key,
+            worker,
+            (),
+            tantivy::IndexSettings::default(),
+        )
     }
 }
 
@@ -1519,6 +1527,7 @@ impl<E> Index<E> {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
         state: E,
+        settings: tantivy::IndexSettings,
     ) -> anyhow::Result<Self> {
         Self::with_directory(
             memory_directory::MemoryDirectory::default(),
@@ -1528,9 +1537,11 @@ impl<E> Index<E> {
             key,
             worker,
             state,
+            settings,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_directory(
         directory: memory_directory::MemoryDirectory,
         schema: Schema,
@@ -1539,10 +1550,10 @@ impl<E> Index<E> {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
         state: E,
+        settings: tantivy::IndexSettings,
     ) -> anyhow::Result<Self> {
-        let index =
-            tantivy::Index::create(directory, schema.clone(), tantivy::IndexSettings::default())
-                .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
+        let index = tantivy::Index::create(directory, schema.clone(), settings)
+            .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
         index.tokenizers().register(tokenizer_name, tokenizer);
         let reader = Reader::new(&index, key, worker)?;
         let wake = Arc::new(Notify::new());
