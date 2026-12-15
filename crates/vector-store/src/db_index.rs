@@ -263,7 +263,7 @@ pub(crate) async fn new<T: DbDriver>(
         .borrow()
         .cdc_fetch_concurrency
         .map_or_else(concurrency_limit, NonZeroUsize::get);
-    let cdc_fetches = Arc::new(db_cdc::CdcFetches::new(cdc_fetches, key.to_string()));
+    let semaphore = Arc::new(Semaphore::new(cdc_fetches));
 
     let fetch_permits = Arc::new(Semaphore::new(concurrency_limit()));
 
@@ -276,7 +276,7 @@ pub(crate) async fn new<T: DbDriver>(
         internals.clone(),
         metrics.clone(),
         tx_embeddings.clone(),
-        Arc::clone(&cdc_fetches),
+        Arc::clone(&semaphore),
         CdcReaderConfig::Wide,
     );
 
@@ -289,7 +289,7 @@ pub(crate) async fn new<T: DbDriver>(
         internals,
         metrics,
         tx_embeddings.clone(),
-        cdc_fetches,
+        semaphore,
         CdcReaderConfig::Fine,
     );
 

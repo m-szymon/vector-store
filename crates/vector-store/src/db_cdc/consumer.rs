@@ -15,9 +15,6 @@ use crate::Metrics;
 use crate::NonemptyArc;
 use crate::PrimaryKey;
 use crate::Timestamp;
-use crate::db_cdc::fetched::CdcFetches;
-use crate::db_cdc::fetched::Claim;
-use crate::db_cdc::fetched::fetched;
 use crate::db_index;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -31,10 +28,10 @@ use scylla_cdc::consumer::ConsumerFactory;
 use scylla_cdc::consumer::OperationType;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tracing::debug;
 use tracing::error;
-use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -56,7 +53,7 @@ struct CdcConsumerData<T: DbDriver> {
     kind: IndexKind,
     tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
     metrics: Arc<Metrics>,
-    fetches: Arc<CdcFetches>,
+    semaphore: Arc<Semaphore>,
     /// The CDC reader feeding this consumer, labelling its indexing lag: the fine reader's is how
     /// long a change takes to become searchable, the wide one's is its delayed re-read.
     reader: &'static str,
@@ -141,8 +138,6 @@ struct CdcConsumer<T: DbDriver> {
     consumer_data: Arc<CdcConsumerData<T>>,
     primary_key: Arc<Vec<CqlValue>>,
     timestamp: Timestamp,
-    /// The time of the change's log row, which tells two changes of a row in one millisecond apart.
-    time: Uuid,
     operation: Operation,
 }
 
@@ -156,46 +151,19 @@ impl<T: DbDriver> CdcConsumer<T> {
     }
 
     async fn process_upsert(&self) {
-        let change = (
-            PrimaryKey::from(self.primary_key.iter().cloned()),
-            self.time,
-        );
+        let permit = Arc::clone(&self.consumer_data.semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
         let primary_key = Arc::clone(&self.primary_key);
         let timestamp = self.timestamp;
         let consumer_data = Arc::clone(&self.consumer_data);
-        match self.consumer_data.fetches.claim(change) {
-            Claim::First(outcome) => {
-                let permit = self
-                    .consumer_data
-                    .fetches
-                    .permits()
-                    .acquire_owned()
-                    .await
-                    .unwrap();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let result = consumer_data.process_upsert(primary_key, timestamp).await;
-                    outcome.send_replace(Some(result.is_ok()));
-                    if let Err(err) = result {
-                        error!("Error processing upsert: {err}");
-                    }
-                });
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(err) = consumer_data.process_upsert(primary_key, timestamp).await {
+                error!("Error processing upsert: {err}");
             }
-            Claim::Second(outcome) => {
-                if *outcome.borrow() == Some(true) {
-                    return;
-                }
-                tokio::spawn(async move {
-                    if fetched(outcome).await {
-                        return;
-                    }
-                    let _permit = consumer_data.fetches.permits().acquire_owned().await;
-                    if let Err(err) = consumer_data.process_upsert(primary_key, timestamp).await {
-                        error!("Error processing upsert: {err}");
-                    }
-                });
-            }
-        }
+        });
     }
 
     async fn process_delete(&self) {
@@ -273,7 +241,6 @@ impl<T: DbDriver> Consumer for CdcConsumer<T> {
         }
         self.primary_key = Arc::new(primary_key);
         self.timestamp = timestamp;
-        self.time = row.time;
         self.operation = operation;
 
         self.process_row().await;
@@ -291,7 +258,6 @@ impl<T: DbDriver> ConsumerFactory for CdcConsumerFactory<T> {
             consumer_data: Arc::clone(&self.0),
             primary_key: Arc::new(vec![]),
             timestamp: Timestamp::MIN,
-            time: Uuid::nil(),
             operation: Operation::Upsert,
         })
     }
@@ -304,7 +270,7 @@ impl<T: DbDriver> CdcConsumerFactory<T> {
         metadata: &IndexMetadata,
         metrics: Arc<Metrics>,
         tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
-        fetches: Arc<CdcFetches>,
+        semaphore: Arc<Semaphore>,
         reader: &'static str,
     ) -> anyhow::Result<Self> {
         let cluster = db_driver.cluster(&session);
@@ -363,7 +329,7 @@ impl<T: DbDriver> CdcConsumerFactory<T> {
             kind: metadata.kind.clone(),
             tx,
             metrics,
-            fetches,
+            semaphore,
             reader,
         })))
     }
