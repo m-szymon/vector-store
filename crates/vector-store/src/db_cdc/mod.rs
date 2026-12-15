@@ -6,11 +6,9 @@
 pub(crate) mod actor;
 mod checkpoint_saver;
 mod consumer;
-mod fetched;
 
 pub(crate) const READER_WIDE: &str = "wide";
 pub(crate) const READER_FINE: &str = "fine";
 
 pub(crate) use actor::CdcReaderConfig;
 pub(crate) use actor::new;
-pub(crate) use fetched::CdcFetches;
