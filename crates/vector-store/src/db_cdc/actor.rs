@@ -15,6 +15,7 @@ use crate::db_cdc::READER_FINE;
 use crate::db_cdc::READER_WIDE;
 use crate::db_cdc::checkpoint_saver::MetricsCheckpointSaver;
 use crate::db_cdc::consumer::CdcConsumerFactory;
+use crate::db_cdc::fetched::CdcFetches;
 use crate::db_driver::CdcLogReaderConfig;
 use crate::db_index::DbIndexSession;
 use crate::internals::Internals;
@@ -28,7 +29,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use tokio::sync::Notify;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::time;
@@ -114,7 +114,7 @@ pub(crate) fn new<T: DbDriver>(
     internals: mpsc::Sender<Internals>,
     metrics: Arc<Metrics>,
     tx_embeddings: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
-    semaphore: Arc<Semaphore>,
+    fetches: Arc<CdcFetches>,
     config: CdcReaderConfig,
 ) -> mpsc::Sender<DbCdc> {
     let (tx, mut rx) = mpsc::channel::<DbCdc>(perf::channel_size().into());
@@ -130,7 +130,7 @@ pub(crate) fn new<T: DbDriver>(
         Arc::clone(&metrics),
         metadata.keyspace_name.clone(),
         metadata.index_name.clone(),
-        semaphore,
+        fetches,
     );
     let name = reader.name;
     let actor_key = metadata.key();
@@ -211,7 +211,7 @@ struct CdcReaderState<T: DbDriver> {
     handler_task: Option<tokio::task::JoinHandle<Duration>>,
     shutdown_notify: Arc<Notify>,
     error_notify: Arc<Notify>,
-    semaphore: Arc<Semaphore>,
+    fetches: Arc<CdcFetches>,
     start: Duration,
     name: &'static str,
     params_fn: fn(&Config) -> CdcReaderParams,
@@ -228,7 +228,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         metrics: Arc<Metrics>,
         keyspace: KeyspaceName,
         index_name: IndexName,
-        semaphore: Arc<Semaphore>,
+        fetches: Arc<CdcFetches>,
     ) -> Self {
         let state = Self {
             db_driver,
@@ -236,7 +236,7 @@ impl<T: DbDriver> CdcReaderState<T> {
             handler_task: None,
             shutdown_notify: Arc::new(Notify::new()),
             error_notify: Arc::new(Notify::new()),
-            semaphore,
+            fetches,
             start: cdc_now(),
             name,
             params_fn,
@@ -306,7 +306,7 @@ impl<T: DbDriver> CdcReaderState<T> {
             session.clone(),
             metadata.clone(),
             tx_embeddings.clone(),
-            Arc::clone(&self.semaphore),
+            Arc::clone(&self.fetches),
             Arc::clone(&self.metrics),
             self.name,
         )
@@ -452,7 +452,7 @@ async fn create_cdc_reader<T: DbDriver>(
     session: T::Session,
     metadata: IndexMetadata,
     tx_embeddings: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
-    semaphore: Arc<Semaphore>,
+    fetches: Arc<CdcFetches>,
     metrics: Arc<Metrics>,
     reader_name: &'static str,
 ) -> anyhow::Result<(
@@ -465,7 +465,7 @@ async fn create_cdc_reader<T: DbDriver>(
         &metadata,
         Arc::clone(&metrics),
         tx_embeddings,
-        semaphore,
+        fetches,
         reader_name,
     )
     .await?;
@@ -568,7 +568,7 @@ mod tests {
             metrics,
             "ks".into(),
             "idx".into(),
-            Semaphore::new(1).into(),
+            CdcFetches::new(1, "idx".into()).into(),
         )
     }
 
