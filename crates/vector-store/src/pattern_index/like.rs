@@ -80,6 +80,8 @@ struct GramProbe {
     rarest: Option<usize>,
     /// How many of `terms`, from the first, a segment is asked for.
     asked: usize,
+    /// Whether the grams are ranked once a search; off, every one is asked in every segment.
+    rank: bool,
 }
 
 /// The grams looked up past the rarest once they are ranked: a segment where one of the rarest
@@ -90,20 +92,8 @@ const SPARE_GRAMS: usize = 2;
 /// few rows every gram is about as rare as the next.
 const RANK_MIN_ROWS: u32 = 1000;
 
-/// Off, every gram is looked up in every segment, as before the ranking.
-#[cfg(test)]
-pub(super) static RANK_ONCE_OFF: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn rank_once() -> bool {
-    #[cfg(test)]
-    return !RANK_ONCE_OFF.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(test))]
-    true
-}
-
 impl GramProbe {
-    fn new(terms: Vec<Term>, field: Field, rarest: Option<usize>) -> Self {
+    fn new(terms: Vec<Term>, field: Field, rarest: Option<usize>, rank: bool) -> Self {
         let found = Vec::with_capacity(terms.len());
         let asked = terms.len();
         Self {
@@ -113,6 +103,7 @@ impl GramProbe {
             opened: None,
             rarest,
             asked,
+            rank,
         }
     }
 
@@ -139,10 +130,10 @@ impl GramProbe {
             if let Some(rarest) = self.rarest
                 && rarest < self.found.len()
             {
-                if self.asked == self.terms.len()
+                if self.rank
+                    && self.asked == self.terms.len()
                     && rarest + SPARE_GRAMS < self.terms.len()
                     && segment.num_docs() >= RANK_MIN_ROWS
-                    && rank_once()
                 {
                     let mut order: Vec<usize> = (0..self.terms.len()).collect();
                     order.sort_by_key(|&i| self.found[i].doc_freq);
@@ -422,7 +413,8 @@ impl LikeQuery {
     /// literal characters all stand in runs shorter than `min_gram` has no gram to look up, and
     /// is a [`QueryError`]. With `rarest_grams`, only that many of the pattern's grams are
     /// intersected in a segment, the rarest there. `positions` says the index keeps the places of
-    /// its grams: a pattern of one run of characters is then decided by them.
+    /// its grams: a pattern of one run of characters is then decided by them. The grams are
+    /// ranked once a search (see [`GramProbe`]) unless [`Self::rank_grams_off`] says otherwise.
     pub(super) fn new(
         schema: &Schema,
         field: Field,
@@ -450,7 +442,7 @@ impl LikeQuery {
                 .iter()
                 .map(|gram| Term::from_field_text(field, gram))
                 .collect();
-            Candidates::Grams(GramProbe::new(terms, field, rarest_grams))
+            Candidates::Grams(GramProbe::new(terms, field, rarest_grams, true))
         } else if framed
             .iter()
             .any(|token| matches!(token, Token::Literal(_)))
@@ -485,6 +477,13 @@ impl LikeQuery {
     /// grams.
     fn proven(&self) -> bool {
         matches!(&self.candidates, Candidates::Phrase(probe) if probe.proven)
+    }
+
+    /// Every gram looked up in every segment, as before the grams were ranked once a search.
+    pub(super) fn rank_grams_off(&mut self) {
+        if let Candidates::Grams(probe) = &mut self.candidates {
+            probe.rank = false;
+        }
     }
 
     /// The documents of `segment` that hold every gram of the pattern, in doc id order, the
