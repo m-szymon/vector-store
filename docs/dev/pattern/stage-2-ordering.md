@@ -705,6 +705,12 @@ What the budget does not bound: a request over a large unsorted segment takes th
 reading and as much again, as the two unrepaired segments of the table show. The next section
 is what left such segments out.
 
+A budget of 1 ms for an index (`search_budget_ms: '1'`) on AWS (2026-12-16, run `13fbcc25`, 10M
+names, against an index without it in the same run) bought nothing: the searches of the matrix
+take well under 1 ms, so the budget hardly cut one, and its round was 1-9% slower; it ran
+first, right after the repair, which may be part of it. No measured search is faster with it, so
+the option is not in this series; it waits on the branch `pattern-index-poc-followup` (`20400e46`).
+
 #### A commit written in the order of its keys (2026-11-23)
 
 Tantivy numbers a segment's documents in the order they were added. Rows that arrive in no
@@ -2267,7 +2273,7 @@ still intersects all grams. Whether `max_gram` 4 should be the default stays ope
 
 Raw results: `~/sct-results/20261028-125049-031151/` on the laptop that drove the run.
 
-### The grams ranked once a search (2026-12-16, local)
+### The grams ranked once a search (2026-12-16)
 
 Rarest grams cut the postings a segment opens, not the lookups: each segment still looked up
 every gram of the keyword in its term dictionary before keeping the 4 rarest. At 10M names in 70
@@ -2297,6 +2303,21 @@ A measurement's control: `VECTOR_STORE_PATTERN_RANK_GRAMS_OFF`, index names (or
 `keyspace.index`, in any case) separated by commas, has those indexes look up every gram in every
 segment as before. It is read at the first pattern search, logged then, and not read again: a reload
 of the configuration does not change it.
+
+On AWS (2026-12-16, run `13fbcc25`, 10M names, 69 segments, an r8g.xlarge index node), one index
+ranked its grams and one, named in that variable, did not, each queried in its own round of the
+same run. The node logged the second as searched without ranking. At a page of 20:
+
+| keyword | not ranked | ranked | p99 | walk |
+|---|---|---|---|---|
+| 16 chars | 12.7k q/s | 15.6k q/s (+23%) | 6.6 -> 5.4 ms | 237 -> 181 us |
+| 32 chars | 16.0k q/s | 20.2k q/s (+26%) | 5.4 -> 4.2 ms | 169 -> 126 us |
+| 16 chars at 2000 q/s | | | 1.67 -> 1.54 ms | 223 -> 168 us |
+
+The other keywords (2 and 8 chars, 8 and 12 chars common, a miss, pages of 200) are within -5%
+and +3%. The segments opened for nothing rose for 16 chars from 27.9 to 29.5 a search and nowhere
+else. The 12-character common keyword stays at 9.1k q/s: its time is the stored values read, not
+the lookups. The ranking is kept.
 
 ### Background tasks that share a hand-over to the worker's thread (2026-12-03)
 
