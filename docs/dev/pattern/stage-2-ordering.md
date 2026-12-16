@@ -2267,6 +2267,37 @@ still intersects all grams. Whether `max_gram` 4 should be the default stays ope
 
 Raw results: `~/sct-results/20261028-125049-031151/` on the laptop that drove the run.
 
+### The grams ranked once a search (2026-12-16, local)
+
+Rarest grams cut the postings a segment opens, not the lookups: each segment still looked up
+every gram of the keyword in its term dictionary before keeping the 4 rarest. At 10M names in 70
+segments that was most of the walk of a long keyword, about 0.4 us a gram and segment, some 30
+grams at 32 characters.
+
+The first segment of a search that holds every gram and has 1000 rows or more now ranks them,
+rarest first; the segments after it look up only the rarest and two more. A segment lacking one of
+the others is opened for nothing and its candidates are dropped by the verification, so the matches
+are the same. A keyword of no more grams than that is searched as before.
+
+Locally (10M names, 70 segments, every keyword both ways in one process, the same rows returned),
+per search at a page of 20:
+
+| keyword | every gram looked up | ranked once |
+|---|---|---|
+| 8 chars | 178 us | 177 us |
+| 8 chars, common | 161 us | 163 us |
+| 12 chars, common | 272 us | 263 us (-3%) |
+| 16 chars | 165 us | 118 us (-28%) |
+| 32 chars | 133 us | 102 us (-23%) |
+
+Opening a segment for a 32-character keyword went from about 9 to 4 us, not lower: a segment has a
+cost of its own besides the lookups.
+
+A measurement's control: `VECTOR_STORE_PATTERN_RANK_GRAMS_OFF`, index names (or
+`keyspace.index`, in any case) separated by commas, has those indexes look up every gram in every
+segment as before. It is read at the first pattern search, logged then, and not read again: a reload
+of the configuration does not change it.
+
 ### Background tasks that share a hand-over to the worker's thread (2026-12-03)
 
 Upstream's workers run their blocking tasks on a thread of their own (#722): the worker hands

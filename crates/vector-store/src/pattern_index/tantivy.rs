@@ -2902,6 +2902,58 @@ fn repair_phase(phase: u32) {
 #[cfg(test)]
 const OFF_TRACE_REPAIR: u32 = 64;
 
+/// The grams of a pattern each looked up in every segment, not ranked once a search.
+const OFF_RANK_GRAMS: u32 = 4_194_304;
+
+/// Whether the searches of an index look every gram up in every segment, as before the grams
+/// were ranked once a search: a measurement's control. `VECTOR_STORE_PATTERN_RANK_GRAMS_OFF`
+/// names such indexes, separated by commas, each by its name or as `keyspace.index`, in any case;
+/// read at the first pattern search, and logged then, and never again. The first search of each
+/// index it names is logged too.
+fn rank_grams_off(index_key: &IndexKey) -> bool {
+    static OFF: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        std::env::var("VECTOR_STORE_PATTERN_RANK_GRAMS_OFF")
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .map(|names: Vec<String>| {
+                if !names.is_empty() {
+                    info!("pattern index: the grams are not ranked for the indexes {names:?}");
+                }
+                names
+            })
+            .unwrap_or_default()
+    });
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if OFF.is_empty() {
+        return false;
+    }
+    let key = index_key.to_string();
+    if !names_index(&OFF, &key) {
+        return false;
+    }
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&key) {
+        info!("pattern index: {key} searched without ranking its grams");
+        seen.push(key);
+    }
+    true
+}
+
+/// Whether `names` hold the index of `key` (`keyspace.index`), by its name or by its key, in any
+/// case: CQL folds the names it is given unquoted.
+fn names_index(names: &[String], key: &str) -> bool {
+    let index = key.split_once('.').map_or(key, |(_, index)| index);
+    names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key) || name.eq_ignore_ascii_case(index))
+}
+
 /// Whether a benchmark test has switched the mechanism off; never outside tests.
 fn walk_off(mechanism: u32) -> bool {
     #[cfg(test)]
@@ -4087,6 +4139,9 @@ fn handle_like(
         backend.max_gram(),
         backend.rarest_grams(),
     )?;
+    if walk_off(OFF_RANK_GRAMS) || rank_grams_off(index_key) {
+        like.rank_grams_off();
+    }
     let limit: usize = (*limit.as_ref()).into();
     let partition_id = find_partition_id(table.read().unwrap().deref(), index_key)?;
     let (primary_ids, next_cursor) = {
@@ -4892,7 +4947,11 @@ mod tests {
 
         let mut found = Vec::new();
         for off in [true, false] {
-            super::super::like::RANK_ONCE_OFF.store(off, Relaxed);
+            if off {
+                WALK_OFF.fetch_or(OFF_RANK_GRAMS, Relaxed);
+            } else {
+                WALK_OFF.fetch_and(!OFF_RANK_GRAMS, Relaxed);
+            }
             let before = sender.stats(make_index_key()).await.unwrap().walk;
             let mut ids = search_ordered(&sender, "abcdefgh", 10, SearchWindow::default())
                 .await
@@ -4901,12 +4960,25 @@ mod tests {
             let after = sender.stats(make_index_key()).await.unwrap().walk;
             found.push((ids, after.segments_wasted - before.segments_wasted));
         }
-        super::super::like::RANK_ONCE_OFF.store(false, Relaxed);
         // Every gram looked up, the segments of decoys are skipped; ranked, at least one is
         // opened for nothing. The matches are the same.
         assert_eq!(found[0], (vec![1, 2401], 0), "{found:?}");
         assert_eq!(found[1].0, vec![1, 2401], "{found:?}");
         assert!(found[1].1 > 0, "{found:?}");
+    }
+
+    #[test]
+    fn an_index_is_named_by_its_name_or_its_key() {
+        let names = ["control".to_string(), "ks.other".to_string()];
+        assert!(names_index(&names, "ks.control"));
+        assert!(names_index(&names, "ks.other"));
+        assert!(!names_index(&names, "ks2.other"));
+        assert!(!names_index(&names, "ks.controls"));
+        assert!(!names_index(&[], "ks.control"));
+        assert!(names_index(
+            &["Sub_10M_control".to_string()],
+            "ks.sub_10m_control"
+        ));
     }
 
     #[rstest]
