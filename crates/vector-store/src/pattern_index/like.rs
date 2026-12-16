@@ -64,6 +64,13 @@ enum Candidates {
 /// grams are mostly common ones, and each costs a posting list opened and walked; a few rare ones
 /// narrow the candidates nearly as far (`benches/pattern_probe.rs`: at 16 characters, 4 of the
 /// pattern's 14 grams took the walk to a quarter, with the same matches).
+///
+/// With `rarest`, the first segment of [`RANK_MIN_ROWS`] or more that holds every gram also
+/// ranks them, rarest first, for the rest of the search: the next segments look up only the
+/// rarest and [`SPARE_GRAMS`] more.
+/// A segment lacking one of the others is then opened for nothing, and its candidates are
+/// dropped by the verification; the grams of a pattern are each looked up in every segment
+/// otherwise, which for a long pattern was most of the walk.
 struct GramProbe {
     terms: Vec<Term>,
     field: Field,
@@ -71,17 +78,41 @@ struct GramProbe {
     /// The segment `found` is of.
     opened: Option<SegmentId>,
     rarest: Option<usize>,
+    /// How many of `terms`, from the first, a segment is asked for.
+    asked: usize,
+}
+
+/// The grams looked up past the rarest once they are ranked: a segment where one of the rarest
+/// is common still finds rare ones among these.
+const SPARE_GRAMS: usize = 2;
+
+/// The rows a segment needs for its counts of the grams to rank them: in a fresh segment of a
+/// few rows every gram is about as rare as the next.
+const RANK_MIN_ROWS: u32 = 1000;
+
+/// Off, every gram is looked up in every segment, as before the ranking.
+#[cfg(test)]
+pub(super) static RANK_ONCE_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn rank_once() -> bool {
+    #[cfg(test)]
+    return !RANK_ONCE_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    true
 }
 
 impl GramProbe {
     fn new(terms: Vec<Term>, field: Field, rarest: Option<usize>) -> Self {
         let found = Vec::with_capacity(terms.len());
+        let asked = terms.len();
         Self {
             terms,
             field,
             found,
             opened: None,
             rarest,
+            asked,
         }
     }
 
@@ -93,7 +124,7 @@ impl GramProbe {
         if self.opened != Some(segment.segment_id()) {
             self.opened = None;
             self.found.clear();
-            for i in 0..self.terms.len() {
+            for i in 0..self.asked {
                 let info = inverted
                     .get_term_info(&self.terms[i])
                     .map_err(|e| anyhow!("pattern: failed to look a gram up: {e}"))?;
@@ -108,6 +139,16 @@ impl GramProbe {
             if let Some(rarest) = self.rarest
                 && rarest < self.found.len()
             {
+                if self.asked == self.terms.len()
+                    && rarest + SPARE_GRAMS < self.terms.len()
+                    && segment.num_docs() >= RANK_MIN_ROWS
+                    && rank_once()
+                {
+                    let mut order: Vec<usize> = (0..self.terms.len()).collect();
+                    order.sort_by_key(|&i| self.found[i].doc_freq);
+                    self.terms = order.iter().map(|&i| self.terms[i].clone()).collect();
+                    self.asked = rarest + SPARE_GRAMS;
+                }
                 self.found.sort_unstable_by_key(|info| info.doc_freq);
                 self.found.truncate(rarest);
             }
