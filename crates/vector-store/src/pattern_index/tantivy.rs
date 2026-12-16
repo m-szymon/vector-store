@@ -4842,6 +4842,73 @@ mod tests {
         assert_eq!(ids, vec![2, 4]);
     }
 
+    /// Once a segment holding every gram has ranked them, the next segments are asked for the
+    /// rarest few only: one lacking a common gram is opened, and the verification drops its
+    /// candidates.
+    #[rstest]
+    #[timeout(Duration::from_secs(30))]
+    #[tokio::test]
+    async fn grams_ranked_once_a_search_return_the_matches_of_all_grams() {
+        let rows = 1200;
+        // Committed by the count of rows, the ticks a second apart, so that a busy machine
+        // does not cut a segment short of the rows that rank.
+        let sender = new(
+            PatternIndexConfiguration {
+                key: make_index_key(),
+                options: IndexOptionsPattern {
+                    rarest_grams: "1".parse().unwrap(),
+                    rewrite_wide_segments: RewriteWideSegments::from(false),
+                    ..capped_options(rows as u32)
+                },
+                key_layout: test_layout(),
+            },
+            make_table_with_keys(),
+            worker::new(),
+            make_memory_actor(Allocate::Can),
+            Duration::from_secs(1),
+            rows as usize,
+            None,
+            SearchBudget::default(),
+        );
+        // Segments of 1200 rows, by turns: the keyword and rows holding its last grams, so that
+        // its first ones rank rarest; then rows holding only those first ones.
+        for segment in 0..4 {
+            let ids = segment * rows + 1..=(segment + 1) * rows;
+            if segment % 2 == 0 {
+                add_batch(&sender, ids, |id| {
+                    if id % 2400 == 1 {
+                        "abcdefgh".into()
+                    } else {
+                        format!("defgh {id}")
+                    }
+                })
+                .await;
+            } else {
+                add_batch(&sender, ids, |id| format!("abcde {id}")).await;
+            }
+        }
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert!(stats.tantivy.segment_count >= 4, "{:?}", stats.segments);
+
+        let mut found = Vec::new();
+        for off in [true, false] {
+            super::super::like::RANK_ONCE_OFF.store(off, Relaxed);
+            let before = sender.stats(make_index_key()).await.unwrap().walk;
+            let mut ids = search_ordered(&sender, "abcdefgh", 10, SearchWindow::default())
+                .await
+                .0;
+            ids.sort_unstable();
+            let after = sender.stats(make_index_key()).await.unwrap().walk;
+            found.push((ids, after.segments_wasted - before.segments_wasted));
+        }
+        super::super::like::RANK_ONCE_OFF.store(false, Relaxed);
+        // Every gram looked up, the segments of decoys are skipped; ranked, at least one is
+        // opened for nothing. The matches are the same.
+        assert_eq!(found[0], (vec![1, 2401], 0), "{found:?}");
+        assert_eq!(found[1].0, vec![1, 2401], "{found:?}");
+        assert!(found[1].1 > 0, "{found:?}");
+    }
+
     #[rstest]
     #[timeout(Duration::from_secs(10))]
     #[tokio::test]
