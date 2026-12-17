@@ -1636,6 +1636,13 @@ impl PatternBackend {
     fn rarest_grams(&self) -> Option<usize> {
         self.options.rarest_grams.as_ref().map(|grams| grams.get())
     }
+
+    /// Whether this index keeps an order: table order or its declared columns. An unordered one
+    /// carries no sort fields, keeps Tantivy's merge policy, and answers with the first matches
+    /// its walk finds.
+    fn orders_results(&self) -> bool {
+        self.options.order_by.is_ordered()
+    }
 }
 
 /// What a row contributes to a pattern index: the text to index, and for an index that keeps an
@@ -1667,10 +1674,12 @@ impl PatternBackend {
         // FAST, not STORED: the walk reads them once per candidate, and a columnar read is far
         // cheaper than the document store. Their per-segment min/max is also what lets a search
         // skip whole segments.
-        for field in self.slot_fields() {
-            schema_builder.add_u64_field(&field, FAST);
+        if self.orders_results() {
+            for field in self.slot_fields() {
+                schema_builder.add_u64_field(&field, FAST);
+            }
+            schema_builder.add_u64_field(REPAIRED_FIELD, FAST);
         }
-        schema_builder.add_u64_field(REPAIRED_FIELD, FAST);
         schema_builder.build()
     }
 
@@ -1690,6 +1699,9 @@ impl PatternBackend {
         let mut doc = TantivyDocument::new();
         doc.add_u64(primary_id_field, u64::from(primary_id));
         doc.add_text(text_field, gram::framed(&folded));
+        if !self.orders_results() {
+            return doc;
+        }
         // The caller leaves out a row without a prefix (a null ordering value), so one is always
         // there; a zero prefix keeps the document well-formed if not.
         let prefix = row.prefix.unwrap_or_default();
@@ -1722,6 +1734,9 @@ impl PatternBackend {
     /// ending in "couldn't find segment in SegmentManager". With one decider, `MergesInFlight` sees
     /// every merge. A merge starts up to a tick after the commit that made it possible.
     fn merge_policy(&self) -> Option<fn() -> Box<dyn MergePolicy>> {
+        if !self.orders_results() {
+            return None;
+        }
         self.options.segment_max_docs.as_ref().as_ref()?;
         Some(|| Box::new(tantivy::indexer::NoMergePolicy))
     }
@@ -1733,6 +1748,10 @@ impl PatternBackend {
     /// so the runs they belong to would wait for a commit that may never come once the writes
     /// stop. Run on every tick, since the reader reloads on its own.
     fn after_reload(&self, state: &Arc<PatternIndexState>) {
+        // No bounds to learn and no layout to keep: Tantivy's policy merges as it does elsewhere.
+        if !self.orders_results() {
+            return;
+        }
         self.sync_epoch(state);
         let searcher = state.reader.searcher();
         let mut pieces = self.geometry(&searcher);
@@ -1925,7 +1944,7 @@ impl PatternBackend {
         idle: bool,
         worker: &Sender<Worker>,
     ) {
-        if !*self.options.rewrite_wide_segments.as_ref() {
+        if !self.orders_results() || !*self.options.rewrite_wide_segments.as_ref() {
             return;
         }
         let Some(cap) = *self.options.segment_max_docs.as_ref() else {
@@ -4067,6 +4086,114 @@ fn collect_matches_ordered(
     Ok((ids, resume_at))
 }
 
+/// The page of an unordered index: the first `limit` live matches found, segment after segment,
+/// each in doc id order, and no cursor. The walk stops as soon as the page is full, so a keyword
+/// most rows hold costs a page's worth of candidates, not its postings.
+///
+/// The budget ends the walk as it ends an ordered one, between two segments or once in
+/// [`BUDGET_CHECK_EVERY`] stored values verified, and the page is what was found by then: shorter
+/// than `limit`, and with no cursor still, so the caller cannot tell it from the last one.
+fn collect_matches_unordered(
+    state: &PatternIndexState,
+    like: &mut LikeQuery,
+    limit: usize,
+    budget: SearchBudget,
+) -> anyhow::Result<Vec<PrimaryId>> {
+    let searcher = state.reader.searcher();
+    let started = Instant::now();
+    let mut tally = WalkTally {
+        segments_considered: searcher.segment_readers().len() as u64,
+        ..WalkTally::default()
+    };
+    let spending = Spending::new(budget, &SortWindow::default(), 1);
+    let mut ids = Vec::with_capacity(limit);
+    // A row indexed twice has two documents under one primary id, and is on the page once, as
+    // `Page::insert` keeps it.
+    let mut seen = HashSet::with_capacity(limit);
+    let mut verified: u32 = 0;
+    'segments: for segment in searcher.segment_readers() {
+        if ids.len() >= limit {
+            break;
+        }
+        // Before the budget is looked at, as in the ordered walk: a segment without the grams
+        // costs a look in its dictionary, about what the clock does.
+        let Some(mut scorer) = like.candidates(segment)? else {
+            continue;
+        };
+        tally.segments_opened += 1;
+        if scorer.doc() == TERMINATED {
+            tally.segments_wasted += 1;
+            continue;
+        }
+        if spending.is_spent(&tally) {
+            tally.cut_short = 1;
+            break;
+        }
+        let found = ids.len();
+        let alive = segment.alive_bitset();
+        let primary_ids = segment
+            .fast_fields()
+            .u64(PRIMARY_ID_FIELD)
+            .map_err(|e| anyhow!("pattern: failed to open the primary id column: {e}"))?;
+        let verify = like.needs_verification();
+        let store = if verify {
+            Some(
+                segment
+                    .get_store_reader(STORE_CACHE_BLOCKS)
+                    .map_err(|e| anyhow!("pattern: failed to open the document store: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let mut doc_id = scorer.doc();
+        while doc_id != TERMINATED {
+            tally.postings_scanned += 1;
+            if alive.is_none_or(|alive| alive.is_alive(doc_id)) {
+                let matches = match &store {
+                    Some(store) => {
+                        // The clock is read once in so many, not for every stored value.
+                        if verified.is_multiple_of(BUDGET_CHECK_EVERY)
+                            && verified > 0
+                            && spending.is_spent(&tally)
+                        {
+                            tally.cut_short = 1;
+                            break 'segments;
+                        }
+                        verified += 1;
+                        tally.store_reads += 1;
+                        like.value_matches(store, doc_id)?
+                    }
+                    None => true,
+                };
+                if matches {
+                    tally.heap_entrants += 1;
+                    let primary_id = primary_ids
+                        .first(doc_id)
+                        .ok_or_else(|| anyhow!("pattern: document {doc_id} has no primary id"))?;
+                    if seen.insert(primary_id) {
+                        ids.push(PrimaryId::from(primary_id));
+                    }
+                    if ids.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            doc_id = scorer.advance();
+        }
+        if ids.len() == found {
+            tally.segments_wasted += 1;
+        }
+    }
+    state.backend().walk.record(
+        tally,
+        WalkTimes {
+            walk: started.elapsed(),
+            ..WalkTimes::default()
+        },
+    );
+    Ok(ids)
+}
+
 fn handle_pattern_stats(state: &PatternIndexState) -> PatternStatsR {
     let searcher = state.reader.searcher();
     // Segment by segment, as a merge deletes the files of the segments it replaced while a
@@ -4083,17 +4210,23 @@ fn handle_pattern_stats(state: &PatternIndexState) -> PatternStatsR {
         size_bytes,
         segment_count: searcher.segment_readers().len(),
     };
+    let ordered = state.backend().orders_results();
     let segments = searcher
         .segment_readers()
         .iter()
         .map(|segment| {
             let mut opened = 0;
-            let columns = state.backend().columns_for(segment, &mut opened)?;
-            // The first slot: the first ordering column's sort key, or the token.
-            let bounds = Some((
-                (columns.layout_min >> 64) as u64,
-                (columns.layout_max >> 64) as u64,
-            ));
+            // The first slot: the first ordering column's sort key, or the token. An unordered
+            // index has neither.
+            let bounds = if ordered {
+                let columns = state.backend().columns_for(segment, &mut opened)?;
+                Some((
+                    (columns.layout_min >> 64) as u64,
+                    (columns.layout_max >> 64) as u64,
+                ))
+            } else {
+                None
+            };
             Ok(SegmentLayout {
                 docs: segment.num_docs(),
                 deleted: segment.num_deleted_docs(),
@@ -4102,7 +4235,11 @@ fn handle_pattern_stats(state: &PatternIndexState) -> PatternStatsR {
             })
         })
         .collect::<anyhow::Result<_>>()?;
-    let mut overlap = layout_overlap(&state.backend().geometry(&searcher));
+    let mut overlap = if ordered {
+        layout_overlap(&state.backend().geometry(&searcher))
+    } else {
+        LayoutOverlap::default()
+    };
     overlap.rows_deleted = searcher
         .segment_readers()
         .iter()
@@ -4144,7 +4281,29 @@ fn handle_like(
     }
     let limit: usize = (*limit.as_ref()).into();
     let partition_id = find_partition_id(table.read().unwrap().deref(), index_key)?;
-    let (primary_ids, next_cursor) = {
+    let (primary_ids, next_cursor) = if !backend.orders_results() {
+        // One page: the matches have no order a cursor could name a place in.
+        if window.cursor.is_some() {
+            return Err(crate::QueryError(format!(
+                "pattern index {index_key} is unordered and answers one page a query: \
+                 it has no cursor to go on from"
+            ))
+            .into());
+        }
+        // Nor an order or a range to keep to: refused rather than answered out of them.
+        if window.order.is_some() || window.min_sort_key.is_some() || window.max_sort_key.is_some()
+        {
+            return Err(crate::QueryError(format!(
+                "pattern index {index_key} is unordered: its matches cannot be ordered or \
+                 limited to a range of sort keys"
+            ))
+            .into());
+        }
+        (
+            collect_matches_unordered(state, &mut like, limit, budget)?,
+            None,
+        )
+    } else {
         let columns = state.backend().options.order_by.columns();
         // The request names a direction for the first ordering column; the walk needs to know
         // whether that is the declared order or its reverse. None is the declared order, and an
@@ -4233,15 +4392,21 @@ pub(crate) fn new(
                             in_progress,
                         } => {
                             // Table::upsert writes the column before it emits the operation that
-                            // got us here, so the value is already in place.
-                            let prefix = read_prefix(
-                                table.as_ref(),
-                                &index.options,
-                                &index.key_layout,
-                                partition_id,
-                                primary_id,
-                            );
-                            if prefix.is_none() {
+                            // got us here, so the value is already in place. An unordered index
+                            // reads none of it: it takes every row, whatever its key or columns.
+                            let ordered = index.options.order_by.is_ordered();
+                            let prefix = ordered
+                                .then(|| {
+                                    read_prefix(
+                                        table.as_ref(),
+                                        &index.options,
+                                        &index.key_layout,
+                                        partition_id,
+                                        primary_id,
+                                    )
+                                })
+                                .flatten();
+                            if ordered && prefix.is_none() {
                                 // A null ordering value leaves the row out, as a view leaves out
                                 // a row with a null key column. An update that set it to null
                                 // already removed the old document (RemoveBeforeAddValue).
@@ -6683,6 +6848,138 @@ mod tests {
         }
     }
 
+    fn unordered_options() -> IndexOptionsPattern {
+        IndexOptionsPattern {
+            order_by: OrderBy::Unordered,
+            ..IndexOptionsPattern::default()
+        }
+    }
+
+    /// An unordered index answers the matches a table-order one does, a page with no cursor, and
+    /// keeps no layout: no sort bounds, nothing repaired.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_index_answers_the_matches_on_one_page() {
+        let sender = make_sender_with_options(unordered_options());
+        add_docs(&sender, NICKNAMES).await;
+        assert_eq!(search(&sender, "将军").await, vec![1, 2, 3]);
+        assert_eq!(search(&sender, "南宫").await, vec![6, 7]);
+        assert!(search(&sender, "宫月粉").await.is_empty());
+
+        let (ids, cursor) = search_ordered(&sender, "宫", 2, SearchWindow::default()).await;
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| [6, 7, 8].contains(id)), "{ids:?}");
+        assert_eq!(cursor, None);
+
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert!(!stats.segments.is_empty());
+        assert!(
+            stats
+                .segments
+                .iter()
+                .all(|segment| segment.sort_min.is_none() && segment.sort_max.is_none())
+        );
+        assert_eq!(stats.rewrite.steps, 0);
+    }
+
+    /// A keyword longer than the grams is decided by the stored value, as in an ordered index:
+    /// candidates holding every gram apart are dropped.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_index_verifies_its_candidates() {
+        let sender = make_sender_with_options(unordered_options());
+        for id in 1..=3u64 {
+            add_doc(&sender, id, &format!("abcd{id}cde")).await;
+        }
+        add_doc(&sender, 4, "xxabcdexx").await;
+        assert_eq!(search(&sender, "abcde").await, vec![4]);
+        let stats = sender.stats(make_index_key()).await.unwrap();
+        assert!(stats.walk.store_reads >= 4, "{:?}", stats.walk);
+    }
+
+    /// The matches have no order a cursor could name a place in, so a request that brings one
+    /// is refused rather than answered with the first page again.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_index_refuses_a_cursor() {
+        let sender = make_sender_with_options(unordered_options());
+        add_docs(&sender, NICKNAMES).await;
+        let err = sender
+            .like(
+                make_index_key(),
+                containing("将军"),
+                limit(1),
+                window(Some(1), None, None),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("one page"), "{err}");
+    }
+
+    /// Nor can the matches be put in an order or limited to a range of sort keys, so a request
+    /// that asks for either is refused rather than answered out of it.
+    #[rstest]
+    #[case::order(SearchWindow { order: Some(SortOrder::Asc), ..SearchWindow::default() })]
+    #[case::min_sort_key(SearchWindow { min_sort_key: Some(1), ..SearchWindow::default() })]
+    #[case::max_sort_key(SearchWindow { max_sort_key: Some(1), ..SearchWindow::default() })]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_index_refuses_an_order_or_a_range(#[case] window: SearchWindow) {
+        let sender = make_sender_with_options(unordered_options());
+        add_docs(&sender, NICKNAMES).await;
+        let err = sender
+            .like(make_index_key(), containing("将军"), limit(1), window)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<QueryError>().is_some(), "got: {err}");
+        assert!(err.to_string().contains("cannot be ordered"), "{err}");
+    }
+
+    /// The budget ends an unordered walk as it does an ordered one, and the page is what was
+    /// found by then, with no cursor.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_page_ends_with_the_budget() {
+        let rows: Vec<(u64, String)> = (1..=600).map(|id| (id, nominated(id))).collect();
+        let rows: Vec<(u64, &str)> = rows.iter().map(|(id, row)| (*id, row.as_str())).collect();
+        let budgeted = make_sender_with_budget(
+            unordered_options(),
+            TEST_COMMIT_THRESHOLD,
+            SearchBudget {
+                time: None,
+                work: Some(64),
+            },
+        );
+        add_docs(&budgeted, &rows).await;
+        let page = like(
+            &budgeted,
+            &containing("甲乙丙丁"),
+            20,
+            SearchWindow::default(),
+        )
+        .await;
+        assert!(page.primary_keys.len() < 20, "{}", page.primary_keys.len());
+        assert!(ids_of(&page.primary_keys).iter().all(|id| id % 30 == 0));
+        assert_eq!(page.next_cursor, None);
+        let stats = budgeted.stats(make_index_key()).await.unwrap();
+        assert_eq!(stats.walk.cut_short, 1);
+
+        let unbounded = make_sender_with_options(unordered_options());
+        add_docs(&unbounded, &rows).await;
+        let page = like(
+            &unbounded,
+            &containing("甲乙丙丁"),
+            20,
+            SearchWindow::default(),
+        )
+        .await;
+        assert_eq!(page.primary_keys.len(), 20);
+    }
+
     /// An index without `order_by` answers in the order of its partitions -- by token, as a scan
     /// of the table, or by the scrambled token, as `partition_order` says -- pages through it
     /// with a cursor, and a smaller limit is a prefix of a larger one.
@@ -8968,6 +9265,8 @@ mod tests {
     /// taken, stamped as written then, with MIXED_SEARCHERS (8) searches kept going. WORKER=fifo
     /// serves the workers' tasks first come first served, as without the two classes. Reports the
     /// rows' wait until searchable, the searches' time, and what held the repair.
+    /// MIXED_ORDER=unordered makes the index unordered, against table order, with the size of the
+    /// index and the process's peak memory, so run each in a process of its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn indexing_and_searches_sharing_the_workers() {
@@ -8983,10 +9282,15 @@ mod tests {
         if std::env::var("REPAIR_NO_PLACE").is_ok() {
             WALK_OFF.fetch_or(OFF_POOL_PLACE, Relaxed);
         }
+        let unordered = std::env::var("MIXED_ORDER").is_ok_and(|order| order == "unordered");
         let sender = new(
             PatternIndexConfiguration {
                 key: make_index_key(),
-                options: capped_options(cap),
+                options: if unordered {
+                    unordered_options()
+                } else {
+                    capped_options(cap)
+                },
                 key_layout: test_layout(),
             },
             make_table(bigint_key, |id, _| Some(CqlValue::BigInt(id as i64))),
@@ -9066,8 +9370,27 @@ mod tests {
         times.sort_unstable();
         let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
         let gate: Vec<u64> = GATE_TICKS.iter().map(|ticks| ticks.load(Relaxed)).collect();
+        let peak_mib = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("VmHWM:"))
+                    .and_then(|kib| kib.trim().trim_end_matches(" kB").parse::<u64>().ok())
+            })
+            .map_or(0, |kib| kib / 1024);
         println!(
-            "MIXED|{}|{rows}|{searchers}|sent {sent:.0}s|indexed {indexed:.0}s|wait mean {:.2}s|searches {}|p50 {}|p90 {}|p99 {}|max {} us|fresh {}|steps {}|ticks pending {} lagging {}",
+            "MIXED SIZE|{}|{} MiB|{} segments|{} rows|rewritten {}|merges {}|peak {peak_mib} MiB",
+            if unordered { "unordered" } else { "table" },
+            stats.tantivy.size_bytes >> 20,
+            stats.tantivy.segment_count,
+            stats.tantivy.num_docs,
+            stats.rewrite.docs_rewritten,
+            stats.merges.started,
+        );
+        println!(
+            "MIXED|{}|{}|{rows}|{searchers}|sent {sent:.0}s|indexed {indexed:.0}s|wait mean {:.2}s|searches {}|p50 {}|p90 {}|p99 {}|max {} us|fresh {}|steps {}|ticks pending {} lagging {}",
+            if unordered { "unordered" } else { "table" },
             if fifo { "fifo" } else { "classes" },
             histogram.get_sample_sum() / histogram.get_sample_count().max(1) as f64,
             times.len(),

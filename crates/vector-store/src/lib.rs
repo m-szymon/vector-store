@@ -775,6 +775,9 @@ pub struct OrderColumn {
 ///   returns. Paged.
 /// - `'a DESC, b'`: by those columns, each in its declared direction, then in table order; it
 ///   serves only queries that `ORDER BY` a prefix of them, declared or reversed.
+/// - `'unordered'`: any matches, in no particular order, one page a query: no cursor to go on
+///   from. It keeps no order, so it never writes a row again to put it in place, and it serves a
+///   table whose key table order cannot handle.
 ///
 /// A value that does not parse is kept as `Invalid` rather than replaced by a default, so that
 /// the index is refused: an ordered index that silently became a table-order one would answer
@@ -783,27 +786,39 @@ pub enum OrderBy {
     #[default]
     Table,
     Columns(Arc<[OrderColumn]>),
+    Unordered,
     Invalid(Arc<str>),
 }
 
 impl OrderBy {
-    /// The declared ordering columns; none for table order.
+    /// The declared ordering columns; none for table order or no order.
     pub fn columns(&self) -> &[OrderColumn] {
         match self {
             OrderBy::Columns(columns) => columns,
-            OrderBy::Table | OrderBy::Invalid(_) => &[],
+            OrderBy::Table | OrderBy::Unordered | OrderBy::Invalid(_) => &[],
         }
+    }
+
+    /// Whether the index keeps an order: table order or its declared columns.
+    pub fn is_ordered(&self) -> bool {
+        matches!(self, OrderBy::Table | OrderBy::Columns(_))
     }
 }
 
 impl FromStr for OrderBy {
     type Err = anyhow::Error;
 
-    /// A comma-separated list of columns, each optionally followed by `ASC` or `DESC`. Column
-    /// names follow CQL's rules: unquoted ones are case-insensitive (lowercased), double-quoted
-    /// ones are taken as written, with `""` for a quote.
+    /// A comma-separated list of columns, each optionally followed by `ASC` or `DESC`, or the
+    /// keyword `unordered`. Column names follow CQL's rules: unquoted ones are case-insensitive
+    /// (lowercased), double-quoted ones are taken as written, with `""` for a quote. The keyword
+    /// is unquoted only, so a column named `unordered` is written `"unordered"`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let items = split_order_items(s)?;
+        if let [(name, false, None)] = items.as_slice()
+            && name.eq_ignore_ascii_case("unordered")
+        {
+            return Ok(OrderBy::Unordered);
+        }
         anyhow::ensure!(
             items.len() <= MAX_ORDER_COLUMNS,
             "order_by names {} columns, at most {MAX_ORDER_COLUMNS} are supported",
@@ -1863,6 +1878,22 @@ mod tests {
             ]
         );
         assert_eq!(OrderBy::default(), OrderBy::Table);
+
+        // The keyword, unquoted and alone; quoted or with a direction it is a column.
+        assert_eq!("unordered".parse::<OrderBy>().unwrap(), OrderBy::Unordered);
+        assert_eq!(
+            " UNORDERED ".parse::<OrderBy>().unwrap(),
+            OrderBy::Unordered
+        );
+        assert_eq!(
+            columns(r#""unordered""#.parse().unwrap()),
+            vec![("unordered".to_string(), false)]
+        );
+        assert_eq!(
+            columns("unordered DESC".parse().unwrap()),
+            vec![("unordered".to_string(), true)]
+        );
+        assert!(OrderBy::Table.is_ordered() && !OrderBy::Unordered.is_ordered());
 
         for bad in [
             "",

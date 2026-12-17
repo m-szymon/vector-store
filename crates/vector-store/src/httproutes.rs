@@ -272,6 +272,7 @@ impl From<&IndexOptionsPattern> for PatternIndexOptions {
         PatternIndexOptions {
             order_by: match &options.order_by {
                 crate::OrderBy::Table => None,
+                crate::OrderBy::Unordered => Some("unordered".to_string()),
                 crate::OrderBy::Invalid(value) => Some(value.to_string()),
                 crate::OrderBy::Columns(columns) => Some(
                     columns
