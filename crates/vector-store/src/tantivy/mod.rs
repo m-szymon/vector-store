@@ -1434,9 +1434,12 @@ struct WriteSession<E> {
     ticked: bool,
     // Whether the writer is applying changes or is lent right now.
     busy: bool,
-    // Whether the session that runs has not ended by itself yet: one dropped as it waits
+    // Whether the session that runs has not ended by itself yet: one dropped before it ends
     // finds this set.
     cut_off: bool,
+    // The sessions started so far, the last of them the one that runs: the `CutOff` of a
+    // session that has ended leaves the next one be.
+    started: u64,
     state: WriteSessionState,
 }
 
@@ -1572,6 +1575,7 @@ impl<E> Index<E> {
                 ticked: false,
                 busy: false,
                 cut_off: false,
+                started: 0,
                 state: WriteSessionState::Idle,
             }),
             hold: Mutex::new(Hold::default()),
@@ -1755,23 +1759,40 @@ impl<E: Send + Sync + 'static> Index<E> {
     /// runs and there is something for it: buffered changes, a caller waiting for the
     /// writer, or rows the last writer left held. With `tick` the flush is the tick's.
     fn flush(self: &Arc<Self>, tick: bool) {
-        let mut session = self.session.lock().unwrap();
-        match session.state {
-            WriteSessionState::Idle => {
-                // Rows the last writer left held count as uncommitted, cut into stretches
-                // or not: a session that gave its thread way has them written by the next.
-                if session.mutations.is_empty()
-                    && session.loans.is_empty()
-                    && !self.uncommitted.load(Ordering::Relaxed)
-                {
-                    return;
+        let start = {
+            let mut session = self.session.lock().unwrap();
+            let start = match session.state {
+                WriteSessionState::Idle => {
+                    // Rows the last writer left held count as uncommitted, cut into
+                    // stretches or not: a session that gave its thread way has them written
+                    // by the next.
+                    if session.mutations.is_empty()
+                        && session.loans.is_empty()
+                        && !self.uncommitted.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    session.cut_off = true;
+                    session.started += 1;
+                    Some(session.started)
                 }
-                tokio::spawn(write_session(Arc::clone(self)));
-            }
-            _ => self.wake.notify_one(),
+                _ => {
+                    self.wake.notify_one();
+                    None
+                }
+            };
+            session.ticked |= tick;
+            session.state = WriteSessionState::Requested;
+            start
+        };
+        // Spawned with the session unlocked: a runtime that shuts down drops the task here,
+        // before it runs, and `CutOff` takes the lock as it is dropped.
+        if let Some(started) = start {
+            tokio::spawn(write_session(
+                Arc::clone(self),
+                CutOff(Arc::clone(self), started),
+            ));
         }
-        session.ticked |= tick;
-        session.state = WriteSessionState::Requested;
     }
 
     /// The writer, lent by the write session, for a caller that has to read the index and
@@ -1789,6 +1810,23 @@ impl<E: Send + Sync + 'static> Index<E> {
     }
 }
 
+/// Ends a write session dropped before it ended by itself -- its runtime is shut down, as it
+/// waits or before it ever ran -- so that its callers get no writer: a caller blocked for the
+/// writer would wait for ever, and the runtime for that caller.
+struct CutOff<E>(Arc<Index<E>>, u64);
+
+impl<E> Drop for CutOff<E> {
+    fn drop(&mut self) {
+        let mut session = self.0.session.lock().unwrap();
+        if session.cut_off && session.started == self.1 {
+            session.state = WriteSessionState::Idle;
+            session.busy = false;
+            session.cut_off = false;
+            session.loans.clear();
+        }
+    }
+}
+
 /// Flushes the buffered changes of the index, in turns. A turn waits
 /// for an indexing thread and creates a writer. Tantivy merges the segments of the index
 /// while the writer lives, so the writer stays until nothing is left to merge, nothing is
@@ -1800,7 +1838,7 @@ impl<E: Send + Sync + 'static> Index<E> {
 ///
 /// Between two flushes the session lends the writer to a caller of `Index::lock_writer`,
 /// one at a time, with the buffer applied before each.
-async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
+async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>, _cut_off: CutOff<E>) {
     let commit_threshold = index.commit_threshold.load(Ordering::Relaxed);
     let key = index.reader.inner.key.clone();
     let worker = index.reader.inner.worker.clone();
@@ -1818,22 +1856,6 @@ async fn write_session<E: Send + Sync + 'static>(index: Arc<Index<E>>) {
         session.cut_off = false;
         session.loans.clear();
     };
-    // A session dropped as it waits -- its runtime is shut down -- ends as well: a caller
-    // blocked for the writer would wait for ever, and the runtime for that caller.
-    struct CutOff<E>(Arc<Index<E>>);
-    impl<E> Drop for CutOff<E> {
-        fn drop(&mut self) {
-            let mut session = self.0.session.lock().unwrap();
-            if session.cut_off {
-                session.state = WriteSessionState::Idle;
-                session.busy = false;
-                session.cut_off = false;
-                session.loans.clear();
-            }
-        }
-    }
-    index.session.lock().unwrap().cut_off = true;
-    let _cut_off = CutOff(Arc::clone(&index));
     let threads = indexing_threads();
     #[cfg(test)]
     let threads = index.threads.get().copied().unwrap_or(threads);
@@ -2896,6 +2918,56 @@ mod tests {
             .flat_map(|&token| [token; 100])
             .collect();
         assert_eq!(estimate_rows(&mut read), None);
+    }
+
+    /// A caller that asks for the writer as the runtime shuts down -- a repair step still at
+    /// work on a blocking thread -- gets none, and the runtime ends, though the write session
+    /// that would lend the writer is dropped before it runs.
+    #[test]
+    fn a_writer_asked_for_as_the_runtime_shuts_down_is_refused() {
+        // Dropped with the tasks of the runtime, before its blocking threads are waited for.
+        struct Dropped(std::sync::mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                _ = self.0.send(());
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            let mut schema = Schema::builder();
+            schema.add_u64_field("primary_id", INDEXED | STORED | FAST);
+            schema.add_text_field("text", TEXT | STORED);
+            let index = Arc::new(
+                Index::<()>::new(
+                    schema.build(),
+                    "default",
+                    TextAnalyzer::from(SimpleTokenizer::default()),
+                    &make_index_key(),
+                    crate::worker::new(),
+                )
+                .unwrap(),
+            );
+            let dropped = Dropped(dropped_tx);
+            tokio::spawn(async move {
+                let _dropped = dropped;
+                std::future::pending::<()>().await
+            });
+            tokio::task::spawn_blocking(move || {
+                _ = dropped_rx.recv();
+                _ = asked_tx.send(index.lock_writer().is_some());
+            });
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(
+            asked_rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(false)
+        );
     }
 
     /// The nice value of each thread of the process whose name starts with `name`, by its id.
