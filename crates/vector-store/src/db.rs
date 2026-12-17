@@ -621,21 +621,32 @@ fn pattern_index_options(options: &BTreeMap<String, String>) -> IndexOptionsPatt
             OrderBy::Invalid(value.as_str().into())
         })
     });
-    // An order that did not parse gets no defaults: the index is refused anyway.
-    let ordered = !matches!(order_by, OrderBy::Invalid(_));
+    // An order that did not parse gets no defaults: the index is refused anyway. An unordered
+    // index has no order to lay its segments out in or repair its rows into: it keeps Tantivy's
+    // merge policy, whatever `segment_rows` and `rewrite` say.
+    let ordered = order_by.is_ordered();
+    if order_by == OrderBy::Unordered {
+        for name in ["segment_rows", "rewrite"] {
+            if let Some(value) = options.get(name) {
+                warn!("the index option '{name}' = '{value}' does nothing for an unordered index");
+            }
+        }
+    }
     // `segment_rows` caps segment size and switches on the range-aware merge policy. An
     // index gets the cap unless it says otherwise ('0' turns it off): without it a deep page costs several times what the first one does.
-    let segment_max_docs: SegmentMaxDocs = if options.contains_key("segment_rows") {
-        parse_index_option(options, "segment_rows")
-    } else if ordered {
-        SegmentMaxDocs::from(Some(DEFAULT_SEGMENT_ROWS))
-    } else {
+    let segment_max_docs: SegmentMaxDocs = if !ordered {
         SegmentMaxDocs::default()
+    } else if options.contains_key("segment_rows") {
+        parse_index_option(options, "segment_rows")
+    } else {
+        SegmentMaxDocs::from(Some(DEFAULT_SEGMENT_ROWS))
     };
     // `rewrite` repairs rows out of sort order into disjoint segments, which needs the cap. On by
     // default wherever there is a cap: an index created on a loaded table is unusable for
     // ordered queries until it runs.
-    let rewrite_wide_segments: RewriteWideSegments = if options.contains_key("rewrite") {
+    let rewrite_wide_segments: RewriteWideSegments = if !ordered {
+        RewriteWideSegments::from(false)
+    } else if options.contains_key("rewrite") {
         parse_index_option(options, "rewrite")
     } else {
         RewriteWideSegments::from(segment_max_docs.as_ref().is_some())
@@ -1776,6 +1787,16 @@ pub(crate) mod tests {
         let uncapped = options(&[("order_by", "register_time"), ("segment_rows", "0")]);
         assert_eq!(*uncapped.segment_max_docs.as_ref(), None);
         assert!(!*uncapped.rewrite_wide_segments.as_ref());
+
+        // An unordered index keeps neither, whatever it asks for.
+        let unordered = options(&[
+            ("order_by", "unordered"),
+            ("segment_rows", "400000"),
+            ("rewrite", "true"),
+        ]);
+        assert_eq!(unordered.order_by, OrderBy::Unordered);
+        assert_eq!(*unordered.segment_max_docs.as_ref(), None);
+        assert!(!*unordered.rewrite_wide_segments.as_ref());
 
         // A long keyword intersects its 4 rarest grams unless `rarest_grams` says how many; '0' is
         // all of them.

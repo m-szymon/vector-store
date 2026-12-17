@@ -197,7 +197,7 @@ pub struct FulltextIndexOptions {
 #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 /// Options a pattern index was created with.
 pub struct PatternIndexOptions {
-    /// The column results are ordered by, or absent for unspecified order.
+    /// The columns results are ordered by, `unordered` for no order, or absent for table order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_by: Option<String>,
     /// Length in characters of the shortest indexed substring; queries shorter than this are rejected.
@@ -586,10 +586,10 @@ pub struct PostIndexLikeRequest {
     /// The maximum number of primary keys to return: the size of a page.
     #[serde(default)]
     pub limit: Limit,
-    /// Resume a search after the previous page: the previous response's `next_cursor`, passed back unchanged. Opaque to the caller (it names the last row's place in the index's order and its primary key).
+    /// Resume a search after the previous page: the previous response's `next_cursor`, passed back unchanged. Opaque to the caller (it names the last row's place in the index's order and its primary key). Refused by an index created with `'order_by': 'unordered'`, which answers one page a query.
     #[serde(default)]
     pub cursor: Option<String>,
-    /// The direction along the index's first ordering column: the declared order when it matches the column's declared direction, its exact reverse otherwise. The declared order when absent; for an index in table order, that is ascending.
+    /// The direction along the index's first ordering column: the declared order when it matches the column's declared direction, its exact reverse otherwise. The declared order when absent; for an index in table order, that is ascending. Ignored by an unordered index.
     #[serde(default)]
     pub order: Option<SortOrder>,
     /// Restrict the search to rows whose first ordering column is at least (or, when the bound is exclusive, above) this. Only meaningful for an index created with `order_by` columns; ignored otherwise.
@@ -606,9 +606,9 @@ pub struct PostIndexLikeRequest {
 #[derive(serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
 /// Response for LIKE search.
 pub struct PostIndexLikeResponse {
-    /// Primary keys of the matching rows, one array of values per primary key column, in the index's order: its `order_by` columns, then table order; table order alone without `order_by`.
+    /// Primary keys of the matching rows, one array of values per primary key column, in the index's order: its `order_by` columns, then table order; table order alone without `order_by`; no particular order for an unordered index, whose page holds the first matches it finds.
     pub primary_keys: HashMap<ColumnName, Vec<Value>>,
-    /// Pass as the next request's `cursor`, unchanged, to read the following page. Absent when this page exhausted the matches.
+    /// Pass as the next request's `cursor`, unchanged, to read the following page. Absent when this page exhausted the matches, and always for an unordered index: its page holds `limit` rows when that many match, with no way to read on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }

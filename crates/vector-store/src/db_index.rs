@@ -886,9 +886,10 @@ fn validate_order(
     Ok(())
 }
 
-/// Refuses a pattern index -- every one keeps table order, after its declared columns if any --
-/// on a table whose tokens are not Murmur3 hashes or whose key has a column of a type table order does not support,
-/// rather than answering in a wrong order. Returns whether the index needs the clustering order.
+/// Refuses a pattern index in some order -- table order, after its declared columns if any --
+/// on a table whose tokens are not Murmur3 hashes or whose key has a column of a type table order
+/// does not support, rather than answering in a wrong order. An unordered index keeps no order
+/// and takes any table. Returns whether the index needs the clustering order.
 fn check_key_for_order<T: DbDriver>(
     db_driver: &T,
     table: &T::Table,
@@ -897,14 +898,14 @@ fn check_key_for_order<T: DbDriver>(
     let ordered = metadata
         .kind
         .as_pattern()
-        .is_some_and(|options| !matches!(options.order_by, crate::OrderBy::Invalid(_)));
+        .is_some_and(|options| options.order_by.is_ordered());
     if !ordered {
         return Ok(false);
     }
     anyhow::ensure!(
         db_driver.uses_murmur3(table),
         "pattern index {}.{}: the table's partitioner is not Murmur3, so the index cannot keep \
-         table order",
+         table order; create the index with 'order_by': 'unordered'",
         metadata.keyspace_name,
         metadata.index_name,
     );
@@ -913,7 +914,7 @@ fn check_key_for_order<T: DbDriver>(
         anyhow::ensure!(
             typ.as_ref().is_some_and(is_key_type_supported),
             "pattern index {}.{}: primary key column {column} is of a type table order does not \
-             support ({typ:?})",
+             support ({typ:?}); create the index with 'order_by': 'unordered'",
             metadata.keyspace_name,
             metadata.index_name,
         );

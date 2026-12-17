@@ -339,6 +339,54 @@ async fn pattern_like_search_pages_through_the_matches_in_one_order() {
 }
 
 #[tokio::test]
+async fn pattern_like_search_on_an_unordered_index_answers_one_page() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, _hold) = setup_pattern_and_wait(
+        [
+            (vec![CqlValue::Int(1)], "a fox", 10),
+            (vec![CqlValue::Int(2)], "lazy dog", 20),
+            (vec![CqlValue::Int(3)], "fox trot", 30),
+            (vec![CqlValue::Int(4)], "the fox den", 40),
+            (vec![CqlValue::Int(5)], "foxes", 50),
+            (vec![CqlValue::Int(6)], "outfox", 60),
+        ],
+        6,
+        IndexOptionsPattern {
+            order_by: "unordered".parse().unwrap(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let page_of = |limit: usize| {
+        client.like_page(
+            &keyspace_name,
+            &index_name,
+            "%fox%".into(),
+            NonZeroUsize::new(limit).unwrap().into(),
+            None,
+        )
+    };
+
+    let whole = page_of(10).await;
+    let mut keys: Vec<i64> = whole
+        .primary_keys
+        .get(&"pk".into())
+        .unwrap()
+        .iter()
+        .map(|key| key.as_i64().unwrap())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [1, 3, 4, 5, 6]);
+    assert_eq!(whole.next_cursor, None);
+
+    // A full page has no cursor either: the index answers one page a query.
+    let page = page_of(2).await;
+    assert_eq!(page.primary_keys.get(&"pk".into()).unwrap().len(), 2);
+    assert_eq!(page.next_cursor, None);
+}
+
+#[tokio::test]
 async fn pattern_like_search_ignores_letter_case_when_not_case_sensitive() {
     crate::enable_tracing();
 
