@@ -886,39 +886,64 @@ fn validate_order(
     Ok(())
 }
 
-/// Refuses a pattern index -- every one keeps table order, after its declared columns if any --
-/// on a table whose tokens are not Murmur3 hashes or whose key has a column of a type table order does not support,
-/// rather than answering in a wrong order. Returns whether the index needs the clustering order.
+/// Refuses a pattern index in some order -- table order, after its declared columns if any --
+/// on a table whose tokens are not Murmur3 hashes or whose key has a column of a type table order
+/// does not support, rather than answering in a wrong order. An unordered index keeps no order
+/// and takes any partitioner, but not a key column a search reply cannot carry, whose every
+/// match would fail the search. Returns whether the index needs the clustering order.
 fn check_key_for_order<T: DbDriver>(
     db_driver: &T,
     table: &T::Table,
     metadata: &IndexMetadata,
 ) -> anyhow::Result<bool> {
-    let ordered = metadata
-        .kind
-        .as_pattern()
-        .is_some_and(|options| !matches!(options.order_by, crate::OrderBy::Invalid(_)));
-    if !ordered {
+    let Some(options) = metadata.kind.as_pattern() else {
+        return Ok(false);
+    };
+    let column_type =
+        |column: &ColumnName| db_driver.column(table, column).map(|column| column.typ);
+    if !options.order_by.is_ordered() {
+        for column in metadata.primary_key_columns.iter() {
+            let typ = column_type(column);
+            anyhow::ensure!(
+                typ.as_ref().is_some_and(is_key_type_returned),
+                "pattern index {}.{}: primary key column {column} is of a type a search reply \
+                 cannot carry ({typ:?})",
+                metadata.keyspace_name,
+                metadata.index_name,
+            );
+        }
         return Ok(false);
     }
     anyhow::ensure!(
         db_driver.uses_murmur3(table),
         "pattern index {}.{}: the table's partitioner is not Murmur3, so the index cannot keep \
-         table order",
+         table order; create the index with 'order_by': 'unordered'",
         metadata.keyspace_name,
         metadata.index_name,
     );
     for column in metadata.primary_key_columns.iter() {
-        let typ = db_driver.column(table, column).map(|column| column.typ);
+        let typ = column_type(column);
+        // Pointed at an unordered index only where that one would take the type.
+        let hint = if typ.as_ref().is_some_and(is_key_type_returned) {
+            "; create the index with 'order_by': 'unordered'"
+        } else {
+            ""
+        };
         anyhow::ensure!(
             typ.as_ref().is_some_and(is_key_type_supported),
             "pattern index {}.{}: primary key column {column} is of a type table order does not \
-             support ({typ:?})",
+             support ({typ:?}){hint}",
             metadata.keyspace_name,
             metadata.index_name,
         );
     }
     Ok(metadata.primary_key_columns.len().get() > metadata.partition_key_count.get())
+}
+
+/// Whether a search reply can carry a primary-key column of this type: the types
+/// `cql_types::to_json` encodes.
+fn is_key_type_returned(typ: &ColumnType) -> bool {
+    matches!(typ, ColumnType::Native(native) if !matches!(native, NativeType::Counter | NativeType::Duration))
 }
 
 /// The primary-key layout table order and tokens need: which columns are the partition key and how
@@ -1731,5 +1756,26 @@ mod tests {
         #[case] expected: u64,
     ) {
         assert_eq!(range_length(begin, end), expected);
+    }
+
+    /// An unordered index takes the key types a search reply carries: the native ones but a
+    /// counter and a duration, and no collection, tuple or user type.
+    #[test]
+    fn key_types_a_search_reply_carries() {
+        let native = |typ| ColumnType::Native(typ);
+        for typ in [
+            NativeType::Text,
+            NativeType::BigInt,
+            NativeType::Decimal,
+            NativeType::Uuid,
+        ] {
+            assert!(is_key_type_returned(&native(typ.clone())), "{typ:?}");
+        }
+        for typ in [NativeType::Duration, NativeType::Counter] {
+            assert!(!is_key_type_returned(&native(typ.clone())), "{typ:?}");
+        }
+        assert!(!is_key_type_returned(&ColumnType::Tuple(vec![native(
+            NativeType::Int
+        )])));
     }
 }

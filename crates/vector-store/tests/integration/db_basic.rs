@@ -731,6 +731,8 @@ fn options_from_metadata(metadata: &IndexMetadata) -> BTreeMap<String, String> {
                 .join(", ");
             if !order_by.is_empty() {
                 options.insert("order_by".to_string(), order_by);
+            } else if pattern.order_by == vector_store::OrderBy::Unordered {
+                options.insert("order_by".to_string(), "unordered".to_string());
             }
         }
     }
