@@ -67,8 +67,10 @@ the same name).
   search took 0.51 ms at p50 for 1.50 and 155-164 ms at p99 for 357-404, at 525-560 searches a
   second for 470-520.
 - **Measured on AWS** (run `5b8fca60`, 10M names, two tables loaded one after the other, one
-  index each, both built while their table loaded): the ScyllaDB node was at about 99% CPU in
-  nearly every phase, so most phases measure it. A keyword of 8 characters was answered 13,633
+  index each, both built while their table loaded): the ScyllaDB node showed about 99% CPU in
+  nearly every phase, but that is mostly its reactor polling; its reactor was busy 86-96% only
+  for 2-character keywords and pages of 200, and 26-39% for keywords of 8 and 16 characters,
+  where the index node was at about 85%. A keyword of 8 characters was answered 13,633
   times a second for 10,749 (+27%), opening 11.8 segments a search for 52.8; one of 16
   characters 21,151 for 15,076 (+40%), 9.5 segments for 30.2. Short and common keywords, pages
   of 200 and 256 clients did not differ (under 12%). Both indexes caught up 225.8 s after the
@@ -95,11 +97,13 @@ the same name).
   (+123%), p99 3.7 ms for 7.6, 16 segments opened for 53; 16 characters 33,018 for 14,583
   (+126%); 32 characters +85%; a rare keyword of 4 characters +88%; 12-character common keywords
   at `limit` 1000 +76%. Misses +15%; rare keywords of 1 and 2 characters and 8-character common
-  ones at 1000 rows level, bound by the ScyllaDB node. The walk took 104 us for 289 (8
+  ones at 1000 rows level, with the ScyllaDB reactor 93-98% busy for both. The walk took 104 us for 289 (8
   characters) and 10 us for 32 (rare 1 character). Table order's numbers match run `5b8fca60`
   (10,819 for 10,749), so the gain is the kept column. Beside 5,000 new rows a second: +130% and
   +73%, no rows written again for 205,000 and 286,000, 18-19 segments for 83. The ScyllaDB node
-  was at 100% CPU under the unordered index in nearly every phase; the index node at 80-85%.
+  showed 100% CPU throughout, mostly reactor polling: its reactor was busy 50-59% under the
+  unordered index for keywords of 8-32 characters (23-34% in table order), with the index node
+  at 80-85%; 64 clients waiting 2.6 ms each give the 24,000 searches a second measured.
 - **Before it returns:** decide what a query without paging means to a user.
 - **Cost of leaving it out:**
   - A table whose partitioner is not Murmur3, or whose primary key has a column of a type table
