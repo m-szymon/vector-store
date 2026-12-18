@@ -82,8 +82,22 @@ the same name).
   id column once and keeps it (`layout_for`); the unordered walk opens it on every search, for
   every segment it reads, which is the likely cost (read from the code, not measured). Its walk
   time is the whole search: it records no prepare or page resolve time, so those read 0.
-- **Before it returns:** decide what a query without paging means to a user. Keep the primary id
-  column open per segment, as the ordered walk does, and measure the short keyword again.
+- **The column kept open** (`7984eae1`): the unordered walk keeps a segment's primary id column,
+  pruned on the tick like the ordered cache. Locally (3M rows) a page of 20 over every row took
+  3.4 us for 10.4 in table order, pages of 200 and 1000 3-10 times less; misses and rare
+  keywords stayed slower there, over 370 unmerged segments for 21.
+- **Measured on AWS again** (run `b9c2768f`, the same plan with the column kept open; each set
+  asked for every match, `limit` 1000 for the common ones; both indexes returned the same mean
+  row count in every phase): a keyword of 8 characters 24,098 searches a second for 10,819
+  (+123%), p99 3.7 ms for 7.6, 16 segments opened for 53; 16 characters 33,018 for 14,583
+  (+126%); 32 characters +85%; a rare keyword of 4 characters +88%; 12-character common keywords
+  at `limit` 1000 +76%. Misses +15%; rare keywords of 1 and 2 characters and 8-character common
+  ones at 1000 rows level, bound by the ScyllaDB node. The walk took 104 us for 289 (8
+  characters) and 10 us for 32 (rare 1 character). Table order's numbers match run `5b8fca60`
+  (10,819 for 10,749), so the gain is the kept column. Beside 5,000 new rows a second: +130% and
+  +73%, no rows written again for 205,000 and 286,000, 18-19 segments for 83. The ScyllaDB node
+  was at 100% CPU under the unordered index in nearly every phase; the index node at 80-85%.
+- **Before it returns:** decide what a query without paging means to a user.
 - **Cost of leaving it out:**
   - A table whose partitioner is not Murmur3, or whose primary key has a column of a type table
     order does not support, gets no pattern index at all; `unordered` was its way out.
