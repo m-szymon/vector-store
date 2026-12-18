@@ -55,9 +55,35 @@ the same name).
 - **Why out:** benefit never measured. It is plausible on a write-heavy table with random keys,
   where table order writes every row twice and searches pay for the fresh tier until the repair
   catches up.
-- **Before it returns:** measure ingestion rate, index size and memory, and query capacity under a
-  steady insert stream, unordered against table order. Decide what a query without paging means
-  to a user.
+- **Back on a branch (2026-12-17):** vector-store `pattern-index-poc-unordered` (`9faeb226`),
+  ScyllaDB `pattern-index-poc-followup` (`6f764b2680`, `068975e2c4`). The index keeps no sort
+  slots, caps no segments and rewrites no rows; a search takes the first `limit` live matches,
+  segment by segment, and answers one page with no cursor. ScyllaDB asks for the query's whole
+  LIMIT, at most 1000 whether paged or not, in one request; it refuses ORDER BY, a range and a
+  paging state, and sends a LIKE to an index in table order when the column has both.
+- **Measured locally** (3M rows written in random key order beside 8 searchers, three runs of
+  each): indexed in 11 s for 18-21 s, 7-24 segments for 115-172, no rows written again for
+  about 940,000, 174 MiB of index for 181-190 and a memory peak of 365-370 MiB for 467-479. A
+  search took 0.51 ms at p50 for 1.50 and 155-164 ms at p99 for 357-404, at 525-560 searches a
+  second for 470-520.
+- **Measured on AWS** (run `5b8fca60`, 10M names, two tables loaded one after the other, one
+  index each, both built while their table loaded): the ScyllaDB node was at about 99% CPU in
+  nearly every phase, so most phases measure it. A keyword of 8 characters was answered 13,633
+  times a second for 10,749 (+27%), opening 11.8 segments a search for 52.8; one of 16
+  characters 21,151 for 15,076 (+40%), 9.5 segments for 30.2. Short and common keywords, pages
+  of 200 and 256 clients did not differ (under 12%). Both indexes caught up 225.8 s after the
+  load; the unordered one settled at 19 segments in 31 s for 80 in 73 s. Beside 5,000 new rows a
+  second: no rows written again for 201,000 and 295,000 in the two phases, 25 segments at the
+  end for 83, the same lag, searches a second +4% and +8%. With 256 clients one ScyllaDB shard
+  was at 100% for both indexes, so this run does not say whether an unordered index spreads the
+  first pages that table order sends to one shard (run `0818814c`).
+- **The walk of a short keyword is slower:** 77 us a search for 10 on AWS, with the index node at
+  58% CPU for 35%, though it reads 20 postings for 44. The ordered walk opens a segment's primary
+  id column once and keeps it (`layout_for`); the unordered walk opens it on every search, for
+  every segment it reads, which is the likely cost (read from the code, not measured). Its walk
+  time is the whole search: it records no prepare or page resolve time, so those read 0.
+- **Before it returns:** decide what a query without paging means to a user. Keep the primary id
+  column open per segment, as the ordered walk does, and measure the short keyword again.
 - **Cost of leaving it out:**
   - A table whose partitioner is not Murmur3, or whose primary key has a column of a type table
     order does not support, gets no pattern index at all; `unordered` was its way out.
