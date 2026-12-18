@@ -240,6 +240,10 @@ struct PatternBackend {
     /// the handle itself is a cheap clone. Keyed by segment id, so a merge simply leaves stale
     /// entries behind, which `prune_columns` drops once they outnumber the live segments.
     columns: RwLock<HashMap<SegmentId, SegmentColumns>>,
+    /// The primary id column of each segment an unordered search read, opened once per segment
+    /// for the same reason as `columns`, which an unordered index cannot use: it has no sort
+    /// columns. Pruned with it.
+    primary_ids: RwLock<HashMap<SegmentId, Column<u64>>>,
     /// The segments of the searcher last searched with, as a search wants them: see [`Layout`].
     layout: RwLock<Option<Arc<Layout>>>,
     /// The table's primary-key layout: tokens and table order.
@@ -1293,8 +1297,6 @@ impl PatternBackend {
             .collect()
     }
 
-    /// Drops cache entries, and adoptions, for segments a merge has retired, once they
-    /// outnumber the live ones.
     /// The layout of `searcher`'s segments: the one kept, if it is of this searcher, or a new one,
     /// kept unless a later searcher's is.
     fn layout_for(
@@ -1335,11 +1337,44 @@ impl PatternBackend {
         Ok(layout)
     }
 
+    /// The cached primary id column of `segment`, opened on first sight; `opened` counts a miss.
+    fn primary_id_column(
+        &self,
+        segment: &SegmentReader,
+        opened: &mut u64,
+    ) -> anyhow::Result<Column<u64>> {
+        let id = segment.segment_id();
+        if let Some(column) = self.primary_ids.read().unwrap().get(&id) {
+            return Ok(column.clone());
+        }
+        let column = segment
+            .fast_fields()
+            .u64(PRIMARY_ID_FIELD)
+            .map_err(|e| anyhow!("pattern: failed to open the primary id column: {e}"))?;
+        // Two searches may open the same segment's column at once; the first to keep it counts.
+        let mut cache = self.primary_ids.write().unwrap();
+        let kept = cache.entry(id).or_insert_with(|| {
+            *opened += 1;
+            column
+        });
+        Ok(kept.clone())
+    }
+
+    /// Drops cache entries (the ordered search's columns and the unordered search's primary id
+    /// columns), and adoptions, for segments a merge has retired, once they outnumber the live
+    /// ones.
     fn prune_columns(&self, live: &[SegmentReader]) {
         let keep =
             || -> HashSet<SegmentId> { live.iter().map(|segment| segment.segment_id()).collect() };
         {
             let mut cache = self.columns.write().unwrap();
+            if cache.len() > 2 * live.len().max(1) {
+                let keep = keep();
+                cache.retain(|id, _| keep.contains(id));
+            }
+        }
+        {
+            let mut cache = self.primary_ids.write().unwrap();
             if cache.len() > 2 * live.len().max(1) {
                 let keep = keep();
                 cache.retain(|id, _| keep.contains(id));
@@ -1749,7 +1784,10 @@ impl PatternBackend {
     /// stop. Run on every tick, since the reader reloads on its own.
     fn after_reload(&self, state: &Arc<PatternIndexState>) {
         // No bounds to learn and no layout to keep: Tantivy's policy merges as it does elsewhere.
+        // The primary id columns its searches opened are dropped here as an ordered index's
+        // columns are, from the newest searcher, whether or not searches come.
         if !self.orders_results() {
+            self.prune_columns(state.reader.searcher().segment_readers());
             return;
         }
         self.sync_epoch(state);
@@ -2466,6 +2504,7 @@ fn new_index(
         key_layout: key_layout.clone(),
         walk: WalkCounters::default(),
         columns: RwLock::new(HashMap::new()),
+        primary_ids: RwLock::new(HashMap::new()),
         layout: RwLock::new(None),
         repair: RepairCounters::default(),
         adopted: Mutex::new(HashSet::new()),
@@ -4131,10 +4170,9 @@ fn collect_matches_unordered(
         }
         let found = ids.len();
         let alive = segment.alive_bitset();
-        let primary_ids = segment
-            .fast_fields()
-            .u64(PRIMARY_ID_FIELD)
-            .map_err(|e| anyhow!("pattern: failed to open the primary id column: {e}"))?;
+        let primary_ids = state
+            .backend()
+            .primary_id_column(segment, &mut tally.column_opens)?;
         let verify = like.needs_verification();
         let store = if verify {
             Some(
@@ -6897,6 +6935,42 @@ mod tests {
         assert_eq!(search(&sender, "abcde").await, vec![4]);
         let stats = sender.stats(make_index_key()).await.unwrap();
         assert!(stats.walk.store_reads >= 4, "{:?}", stats.walk);
+    }
+
+    /// A segment's primary id column is opened by the first search that reads the segment and
+    /// kept: the next search opens none.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_index_opens_a_segment_s_columns_once() {
+        let sender = make_sender_with_options(unordered_options());
+        add_docs(&sender, NICKNAMES).await;
+
+        // Tantivy's policy may merge between the searches, and the merged segment's column is
+        // opened once too, so only readings with the same segments before and after count.
+        loop {
+            let before = sender.stats(make_index_key()).await.unwrap();
+            assert_eq!(search(&sender, "将军").await, vec![1, 2, 3]);
+            let first = sender.stats(make_index_key()).await.unwrap();
+            assert_eq!(search(&sender, "将军").await, vec![1, 2, 3]);
+            let second = sender.stats(make_index_key()).await.unwrap();
+            if before.segments != second.segments {
+                continue;
+            }
+            // The totals take in segments merged away in a round that started again.
+            assert!(first.walk.column_opens > 0, "{:?}", first.walk);
+            assert!(
+                first.walk.column_opens - before.walk.column_opens <= first.segments.len() as u64,
+                "{:?}",
+                first.walk
+            );
+            assert_eq!(
+                second.walk.column_opens, first.walk.column_opens,
+                "{:?}",
+                second.walk
+            );
+            break;
+        }
     }
 
     /// The matches have no order a cursor could name a place in, so a request that brings one
