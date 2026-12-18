@@ -8698,6 +8698,24 @@ mod tests {
             },
             None => options,
         };
+        // MATRIX_UNORDERED: the same rows in an unordered index. It answers only the shapes
+        // without a cursor; the others are skipped.
+        let unordered = std::env::var("MATRIX_UNORDERED").is_ok();
+        assert!(
+            !(unordered && partition_order.is_some()),
+            "MATRIX_UNORDERED and MATRIX_PARTITION name two orders"
+        );
+        // As `db.rs` builds one: no segment cap and no rewrite, so Tantivy's policy merges.
+        let options = if unordered {
+            IndexOptionsPattern {
+                order_by: OrderBy::Unordered,
+                segment_max_docs: SegmentMaxDocs::from(None),
+                rewrite_wide_segments: RewriteWideSegments::from(false),
+                ..options
+            }
+        } else {
+            options
+        };
         let table = if tiers {
             make_table(bigint_key, |id, _| Some(CqlValue::BigInt((id % 5) as i64)))
         } else {
@@ -8911,7 +8929,9 @@ mod tests {
                 continue;
             }
             for (shape, limit_n, window) in &shapes {
-                if std::env::var("MATRIX_SHAPE").is_ok_and(|only| only != *shape) {
+                if std::env::var("MATRIX_SHAPE").is_ok_and(|only| only != *shape)
+                    || (unordered && *shape != "newest")
+                {
                     continue;
                 }
                 let before = sender.stats(make_index_key()).await.unwrap().walk;
