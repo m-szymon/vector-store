@@ -2110,10 +2110,16 @@ fn repair_due(idle: bool, catching_up: bool, fresh_rows: u64, overfull: bool) ->
 }
 
 /// A place among the pool's background tasks for one hold of the writer by a repair step, taken
-/// before the writer and given back after it. The step runs on a thread of its own, a hold
-/// being too long for a worker, and with a place it still waits for the searches and the live
-/// writes of every index as the writes of a build do, runs beside at most as many background
-/// tasks as they may, and counts into their share of the workers' time.
+/// once the writer is lent and given back before it. The step runs on a thread of its own, a
+/// hold being too long for a worker, and with a place it still waits for the searches and the
+/// live writes of every index as the writes of a build do, runs beside at most as many
+/// background tasks as they may, and counts into their share of the workers' time.
+///
+/// Not taken before the writer: the write session applies the changes it buffered before it
+/// lends the writer, a build's among them, and those wait for a background place too. Repairs
+/// that held every place while they waited for their writers would wait for ever. Taken after,
+/// the place is waited for with nothing else held but the writer, and the index's own writes
+/// wait for the place as they wait for the hold.
 fn repair_place(worker: &Sender<Worker>) -> Option<worker::Place> {
     if walk_off(OFF_POOL_PLACE) {
         return None;
@@ -2250,10 +2256,10 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
 
     repair_phase(10);
     let waiting = Instant::now();
-    let place = repair_place(worker);
     let mut writer = state
         .lock_writer()
         .ok_or_else(|| anyhow!("pattern: no writer for a repair"))?;
+    let place = repair_place(worker);
     let held = Instant::now();
     repair_phase(11);
     state
@@ -2349,8 +2355,8 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
         );
     }
     drop(searcher);
-    drop(writer);
     drop(place);
+    drop(writer);
     if keys.is_empty() {
         return Ok(false);
     }
@@ -2370,10 +2376,10 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
     for &(low, high, planned) in &ranges {
         repair_phase(20);
         let waiting = Instant::now();
-        let place = repair_place(worker);
         let mut writer = state
             .lock_writer()
             .ok_or_else(|| anyhow!("pattern: no writer for a repair"))?;
+        let place = repair_place(worker);
         let held = Instant::now();
         repair_phase(21);
         state
@@ -2464,8 +2470,8 @@ fn repair_step(state: &Arc<PatternIndexState>, worker: &Sender<Worker>) -> anyho
         // The writes that waited through this hold are applied before the writer is lent
         // again.
         drop(searcher);
-        drop(writer);
         drop(place);
+        drop(writer);
         repair_phase(25);
     }
     let part_count = ranges.len();
