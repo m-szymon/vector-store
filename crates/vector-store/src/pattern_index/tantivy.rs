@@ -1893,10 +1893,15 @@ impl PatternBackend {
         if runs.is_empty() {
             return;
         }
+        // Not held while the writer is waited for: the stats of the index take it on a worker,
+        // and the write session may need a worker before it lends the writer. Only this
+        // index's tick work asks for merges, so the runs are still free once the writer comes.
+        drop(merging);
         // One loan of the writer for all the runs. None: the index is closed.
         let Some(mut writer) = state.lock_writer() else {
             return;
         };
+        let mut merging = self.merging.lock().unwrap();
         for (run, ordered) in runs {
             // The merge runs on Tantivy's own thread; the handle only reports its end, and the
             // next reload picks the merged segment up either way.
