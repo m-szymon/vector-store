@@ -16,7 +16,7 @@ optimisation.
 ## What a pattern index answers
 
 A pattern index replaces the filtered `WHERE col LIKE`. That gives two kinds of query, and the
-`order_by` option says which kind an index serves.
+`order_by` option says which kind an index serves, or that it keeps no order at all.
 
 - **`WHERE col LIKE p` without `ORDER BY`** keeps the meaning of the filtered `LIKE`: rows come in
   table order. An index with no `order_by` option (the default) serves it: it keeps its matches
@@ -25,6 +25,8 @@ A pattern index replaces the filtered `WHERE col LIKE`. That gives two kinds of 
 - **`WHERE col LIKE p ORDER BY ...`** is served only by an index declared with ordering columns,
   and only when the `ORDER BY` has a shape the index supports (below). A query without `ORDER BY`
   never uses an ordered index, and `ORDER BY` is rejected on an index without ordering columns.
+- **`WHERE col LIKE p` on an index declared `'order_by': 'unordered'`** returns up to `LIMIT`
+  matching rows in no particular order, in one reply: see "The unordered index" below.
 
 Table order is the order of a scan of the table. Rows are ordered by token, then by partition key
 (this matters only when two partitions share a token), then by clustering key with the schema's
@@ -185,8 +187,83 @@ Table order costs a write-heavy table on both sides:
 An index ordered by a timestamp does not have this problem: new rows land at one end of the
 range, which is where newest-first queries read. Table order is the adverse case on every write.
 
-An index that keeps no order at all was built for such tables and taken out, its benefit never
-measured: see `postponed.md`, entry 4.
+An index that keeps no order at all serves such tables: see "The unordered index" below.
+
+## The unordered index
+
+An index declared with `'order_by': 'unordered'` keeps no order. It serves the tables table
+order is adverse for (above): writes in random key order, read a page or a handful of rows at a
+time, with no wish for any particular rows.
+
+- **On the node:** the index keeps no sort or token columns, caps no segments and rewrites no
+  rows; Tantivy merges it as it merges any index. A search takes the first `limit` live matches,
+  segment by segment, each row once, and answers one page with no cursor. A request with a cursor,
+  an order or a range of sort keys is refused. The index takes any partitioner, and the key types
+  a search reply can carry (the native types but `counter` and `duration`), where table order
+  needs Murmur3 and the types it can order (`is_key_type_returned` against
+  `is_key_type_supported`). Each segment's primary id column is opened once and kept, pruned on
+  the tick, as the ordered walk keeps its columns.
+- **In ScyllaDB:** a query on the column without `ORDER BY` goes to a table-order index when the
+  column has both. On an unordered index ScyllaDB refuses `ORDER BY` and a range, asks for the
+  query's whole `LIMIT`, at most 1000 whether paged or not, in one request, and ends the query
+  with that reply: a cursor from the node is not passed on, so a paging state never resumes it.
+  The rules of each kind of pattern index are in `docs/cql/dml/select.rst`.
+- **The request budget:** a search that runs out of it (the node's `pattern_search_budget`, 50 ms
+  by default) answers with the matches found so far, and with no cursor that page is the whole
+  answer. Whether such a search should run to its `limit` instead, or fail, is open.
+- **Code:** vector-store `367d726c` (the index), `c1a15a90` (the column kept open), `fa1392de`
+  (its page matrix benchmark); ScyllaDB `ba3d08186c` (the option), `64508eecc6` (the query).
+- **History:** first written in the PoC (vector-store `673e9e2`, `4c245c8`, `125900f`; ScyllaDB
+  `422602bda3`, `41da8b3405`), taken out unmeasured on the move onto upstream (`1c781c6`,
+  `a485a1fd8d`), brought back on a branch on 2026-12-17 and into the series on 2026-12-19 once
+  measured (below). It paged then by `offset`, stable only between writes; it now answers one
+  page.
+
+### Measured
+
+- **Measured locally** (3M rows written in random key order beside 8 searchers, three runs of
+  each): indexed in 11 s for 18-21 s, 7-24 segments for 115-172, no rows written again for
+  about 940,000, 174 MiB of index for 181-190 and a memory peak of 365-370 MiB for 467-479. A
+  search took 0.51 ms at p50 for 1.50 and 155-164 ms at p99 for 357-404, at 525-560 searches a
+  second for 470-520.
+- **Measured on AWS** (run `5b8fca60`, 10M names, two tables loaded one after the other, one
+  index each, both built while their table loaded): the ScyllaDB node showed about 99% CPU in
+  nearly every phase, but that is mostly its reactor polling; its reactor was busy 86-96% only
+  for 2-character keywords and pages of 200, and 26-39% for keywords of 8 and 16 characters,
+  where the index node was at about 85%. A keyword of 8 characters was answered 13,633
+  times a second for 10,749 (+27%), opening 11.8 segments a search for 52.8; one of 16
+  characters 21,151 for 15,076 (+40%), 9.5 segments for 30.2. Short and common keywords, pages
+  of 200 and 256 clients did not differ (under 12%). Both indexes caught up 225.8 s after the
+  load; the unordered one settled at 19 segments in 31 s for 80 in 73 s. Beside 5,000 new rows a
+  second: no rows written again for 201,000 and 295,000 in the two phases, 25 segments at the
+  end for 83, the same lag, searches a second +4% and +8%. With 256 clients one ScyllaDB shard
+  was at 100% for both indexes, so this run does not say whether an unordered index spreads the
+  first pages that table order sends to one shard (run `0818814c`).
+- **The walk of a short keyword is slower:** 77 us a search for 10 on AWS, with the index node at
+  58% CPU for 35%, though it reads 20 postings for 44. The ordered walk opens a segment's primary
+  id column once and keeps it (`layout_for`); the unordered walk opens it on every search, for
+  every segment it reads, which is the likely cost (read from the code, not measured). Its walk
+  time is the whole search: it records no prepare or page resolve time, so those read 0.
+- **The column kept open** (`7984eae1`): the unordered walk keeps a segment's primary id column,
+  pruned on the tick like the ordered cache. Locally (3M rows, the unordered index merged to 15
+  segments, table order at 22) a page of 20 over every row walked in 5.4 us for 11.5, pages of
+  200 and 1000 in 3-6 times less; a miss in 3.5 us for 3.2 and a rare verified keyword in 66 us
+  for 104, level at larger pages. An earlier local run had misses and rare keywords slower, but
+  its benchmark gave the unordered index table order's segment cap, so it never merged (370
+  segments).
+- **Measured on AWS again** (run `b9c2768f`, the same plan with the column kept open; each set
+  asked for every match, `limit` 1000 for the common ones; both indexes returned the same mean
+  row count in every phase): a keyword of 8 characters 24,098 searches a second for 10,819
+  (+123%), p99 3.7 ms for 7.6, 16 segments opened for 53; 16 characters 33,018 for 14,583
+  (+126%); 32 characters +85%; a rare keyword of 4 characters +88%; 12-character common keywords
+  at `limit` 1000 +76%. Misses +15%; rare keywords of 1 and 2 characters and 8-character common
+  ones at 1000 rows level, with the ScyllaDB reactor 93-98% busy for both. The walk took 104 us for 289 (8
+  characters) and 10 us for 32 (rare 1 character). Table order's numbers match run `5b8fca60`
+  (10,819 for 10,749), so the gain is the kept column. Beside 5,000 new rows a second: +130% and
+  +73%, no rows written again for 205,000 and 286,000, 18-19 segments for 83. The ScyllaDB node
+  showed 100% CPU throughout, mostly reactor polling: its reactor was busy 50-59% under the
+  unordered index for keywords of 8-32 characters (23-34% in table order), with the index node
+  at 80-85%; 64 clients waiting 2.6 ms each give the 24,000 searches a second measured.
 
 ## Tests
 
