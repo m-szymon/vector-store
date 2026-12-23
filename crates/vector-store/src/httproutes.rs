@@ -1489,32 +1489,34 @@ async fn post_index_like(
                     .columns()
                     .first()
                     .map(|column| column.name.clone()),
+                order_signature(entry.options()),
             ))
         } else {
             Err(entry.progress())
         }
     };
 
-    let (pattern_sender, primary_key_columns, table_columns, order_by) = match check_index_serving(
-        serving_or_progress,
-        &state.node_state,
-        &keyspace,
-        &index_name,
-        "post_index_like",
-    )
-    .await
-    {
-        Ok(serving) => serving,
-        Err(resp) => {
-            timer.observe_duration();
-            return resp;
-        }
-    };
+    let (pattern_sender, primary_key_columns, table_columns, order_by, order) =
+        match check_index_serving(
+            serving_or_progress,
+            &state.node_state,
+            &keyspace,
+            &index_name,
+            "post_index_like",
+        )
+        .await
+        {
+            Ok(serving) => serving,
+            Err(resp) => {
+                timer.observe_duration();
+                return resp;
+            }
+        };
 
     let cursor = match request
         .cursor
         .as_deref()
-        .map(|text| decode_cursor(text, primary_key_columns.as_slice(), &table_columns))
+        .map(|text| decode_cursor(text, primary_key_columns.as_slice(), &table_columns, &order))
         .transpose()
     {
         Ok(cursor) => cursor,
@@ -1575,7 +1577,7 @@ async fn post_index_like(
             let next_cursor = page
                 .next_cursor
                 .as_ref()
-                .map(|cursor| encode_cursor(cursor, primary_key_columns.as_slice()))
+                .map(|cursor| encode_cursor(cursor, primary_key_columns.as_slice(), &order))
                 .transpose();
             match try_collect_primary_keys(primary_key_columns.as_slice(), &page.primary_keys)
                 .and_then(|primary_keys| Ok((primary_keys, next_cursor?)))
@@ -1650,11 +1652,41 @@ struct CursorJson {
     prefix: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_key: Option<HashMap<httpapi::ColumnName, Value>>,
+    /// The order of the index that made the cursor (see `order_signature`). ScyllaDB keeps the
+    /// cursor in its paging state, which does not say which index it came from: replaced mid-query
+    /// by one with another order, the index would read the prefix in its own order and repeat or
+    /// skip rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<String>,
+}
+
+/// What a cursor's prefix means: the index's order and the order of its partitions. Indexes with
+/// the same signature read one another's cursors alike.
+fn order_signature(options: &IndexOptionsPattern) -> String {
+    let order = match &options.order_by {
+        crate::OrderBy::Table => "table".to_string(),
+        crate::OrderBy::Unordered => "unordered".to_string(),
+        crate::OrderBy::Invalid(text) => format!("invalid {text}"),
+        crate::OrderBy::Columns(columns) => columns
+            .iter()
+            .map(|column| {
+                let direction = if column.descending { "DESC" } else { "ASC" };
+                format!("{} {direction}", column.name.as_ref())
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    let partitions = match options.partition_order {
+        crate::PartitionOrder::Scattered => "scattered",
+        crate::PartitionOrder::Token => "token",
+    };
+    format!("{order}; partitions {partitions}")
 }
 
 fn encode_cursor(
     cursor: &Cursor,
     primary_key_columns: &[crate::ColumnName],
+    order: &str,
 ) -> anyhow::Result<String> {
     let primary_key = cursor
         .primary_key
@@ -1675,6 +1707,7 @@ fn encode_cursor(
     Ok(serde_json::to_string(&CursorJson {
         prefix: cursor.prefix.0.to_vec(),
         primary_key,
+        order: Some(order.to_string()),
     })?)
 }
 
@@ -1682,8 +1715,18 @@ fn decode_cursor(
     text: &str,
     primary_key_columns: &[crate::ColumnName],
     table_columns: &HashMap<crate::ColumnName, NativeType>,
+    order: &str,
 ) -> anyhow::Result<Cursor> {
     let json: CursorJson = serde_json::from_str(text)?;
+    // A cursor naming no order comes from a node before this check, during an upgrade: taken as
+    // it was then, so that a query paging across the upgrade goes on.
+    if let Some(made_by) = json.order.as_deref() {
+        anyhow::ensure!(
+            made_by == order,
+            "the cursor was made by an index in another order ({made_by}), not this one's \
+             ({order}): the query has to start over"
+        );
+    }
     let primary_key = json
         .primary_key
         .map(|mut values| {
@@ -2051,6 +2094,50 @@ mod tests {
 
     fn bound(value: Value, inclusive: bool) -> httpapi::SortBound {
         httpapi::SortBound { value, inclusive }
+    }
+
+    /// A cursor goes back only to an index in the order that made it: one replaced mid-query by
+    /// an index with another order, or another order of partitions, refuses it rather than read
+    /// its prefix in the wrong order.
+    #[test]
+    fn a_cursor_is_refused_by_an_index_in_another_order() {
+        let primary_key_columns: Vec<crate::ColumnName> = vec!["score".into()];
+        let cursor = Cursor {
+            prefix: crate::pattern_index::SortPrefix([7; crate::pattern_index::PREFIX_SLOTS]),
+            primary_key: Some(crate::PrimaryKey::from(vec![CqlValue::BigInt(3)])),
+        };
+        let options = |order_by: &str, partition_order| IndexOptionsPattern {
+            order_by: order_by.parse().unwrap(),
+            partition_order,
+            ..IndexOptionsPattern::default()
+        };
+        let made_by = order_signature(&options("registered DESC", crate::PartitionOrder::Token));
+        let text = encode_cursor(&cursor, &primary_key_columns, &made_by).unwrap();
+
+        let decoded =
+            decode_cursor(&text, &primary_key_columns, &sort_columns(), &made_by).unwrap();
+        assert_eq!(decoded.prefix, cursor.prefix);
+        assert_eq!(decoded.primary_key, cursor.primary_key);
+        for other in [
+            options("registered", crate::PartitionOrder::Token),
+            options("score DESC", crate::PartitionOrder::Token),
+            options("registered DESC", crate::PartitionOrder::Scattered),
+            IndexOptionsPattern::default(),
+        ] {
+            let other = order_signature(&other);
+            assert!(
+                decode_cursor(&text, &primary_key_columns, &sort_columns(), &other).is_err(),
+                "{other}"
+            );
+        }
+        // A cursor that names no order, from a node before this check, is taken as it was: a
+        // query paging across an upgrade goes on.
+        let mut unmarked: Value = serde_json::from_str(&text).unwrap();
+        unmarked.as_object_mut().unwrap().remove("order").unwrap();
+        let unmarked = unmarked.to_string();
+        let decoded =
+            decode_cursor(&unmarked, &primary_key_columns, &sort_columns(), &made_by).unwrap();
+        assert_eq!(decoded.prefix, cursor.prefix);
     }
 
     /// The bound arrives as the column's own value and leaves as the key the index stores for
