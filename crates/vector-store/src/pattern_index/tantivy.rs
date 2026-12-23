@@ -459,6 +459,15 @@ struct Cluster {
     ids: Vec<SegmentId>,
 }
 
+impl Cluster {
+    /// Past the cap and splittable: a repair step never cuts a key, so a cluster whose rows all
+    /// share one layout key -- one partition of a table ordered by its partitions, with more rows
+    /// than the cap -- would be moved whole, as it was, step after step.
+    fn past_cap(&self, cap: u64) -> bool {
+        self.docs > cap && self.min < self.max
+    }
+}
+
 /// The clusters of the ordered pieces, ascending and disjoint.
 fn clusters(pieces: &[Piece], ordered: &[bool]) -> Vec<Cluster> {
     let mut members: Vec<&Piece> = pieces
@@ -630,7 +639,7 @@ fn plan_repair(
         let fresh = (to - from) as u64 * weight;
         let overfull = (stretch % 2 == 1)
             .then(|| &clusters[stretch / 2])
-            .filter(|cluster| cluster.docs > u64::from(cap))
+            .filter(|cluster| cluster.past_cap(u64::from(cap)))
             .map_or(0, |cluster| cluster.docs);
         fresh + overfull
     };
@@ -2032,7 +2041,7 @@ impl PatternBackend {
             .sum();
         let overfull = clusters(&pieces, &ordered)
             .iter()
-            .any(|cluster| cluster.docs > cap);
+            .any(|cluster| cluster.past_cap(cap));
         let pending = fresh_rows > 0 || overfull;
         self.repair.pending.store(pending, Relaxed);
         if !pending {
@@ -2208,18 +2217,24 @@ fn read_keys(
 
 /// `rows`, sorted by layout key, cut into parts of about equal size and at most `size` rows,
 /// each a range of keys: a key is never cut, so the parts are disjoint, and one holding more rows
-/// than `size` is a part of its own.
+/// than `size` is a part of its own. The cut comes before such a key rather than after it: a part
+/// holding a few rows of one key and the many of the next would be past the cap as the cluster
+/// was, and with two keys still count as one to split, every repair step after.
 fn split_parts<T>(rows: Vec<(u128, T)>, size: usize) -> Vec<Vec<(u128, T)>> {
     let size = size.max(1);
     let parts = rows.len().div_ceil(size).max(1);
     let size = rows.len().div_ceil(parts).max(1);
     let mut split: Vec<Vec<(u128, T)>> = Vec::with_capacity(parts);
-    for row in rows {
+    let mut rows = rows.into_iter().peekable();
+    while let Some(first) = rows.next() {
+        let key = first.0;
+        let mut run = vec![first];
+        while let Some(row) = rows.next_if(|row| row.0 == key) {
+            run.push(row);
+        }
         match split.last_mut() {
-            Some(part) if part.len() < size || part.last().is_some_and(|last| last.0 == row.0) => {
-                part.push(row);
-            }
-            _ => split.push(vec![row]),
+            Some(part) if part.len() + run.len() <= size => part.extend(run),
+            _ => split.push(run),
         }
     }
     split
@@ -5658,6 +5673,20 @@ mod tests {
         assert_eq!(range.cluster.unwrap().docs, 140);
     }
 
+    /// A cluster past the cap whose rows all share one key cannot be split, and is not repaired
+    /// for being past the cap: a step would move it whole, as it was, tick after tick.
+    #[test]
+    fn a_cluster_of_one_key_past_the_cap_is_left_alone() {
+        assert_eq!(plan_repair(&[ordered(150, 7, 7, 1)], &[], 1, 100), None);
+        assert_eq!(
+            plan_repair(&[ordered(80, 7, 7, 1), ordered(80, 7, 7, 2)], &[], 1, 100),
+            None
+        );
+        // Fresh rows over it are still repaired.
+        let range = plan_repair(&[ordered(150, 7, 7, 1), piece(5, 7, 7, 2)], &[7], 1, 100).unwrap();
+        assert_eq!((range.low, range.high), (7, 7));
+    }
+
     /// Runs of keys that never decrease; too many, or too short on average, and the segment is
     /// read whole.
     #[test]
@@ -5774,8 +5803,20 @@ mod tests {
             .into_iter()
             .map(|part| part.into_iter().map(|(key, _)| key).collect())
             .collect();
-        assert_eq!(parts, [vec![1, 2, 2, 2], vec![3, 4]]);
+        assert_eq!(parts, [vec![1], vec![2, 2, 2], vec![3, 4]]);
         assert!(split_parts(Vec::<(u128, ())>::new(), 50).is_empty());
+
+        // A few rows of one key, then more of the next than a part holds: cut between the two,
+        // so that the big key is a cluster of its own, which a repair leaves alone.
+        let big_after_small: Vec<(u128, ())> = std::iter::repeat_n(7, 49)
+            .chain(std::iter::repeat_n(8, 101))
+            .map(|key| (key, ()))
+            .collect();
+        let ranges: Vec<(u128, u128, usize)> = split_parts(big_after_small, 50)
+            .iter()
+            .map(|part| (part[0].0, part[part.len() - 1].0, part.len()))
+            .collect();
+        assert_eq!(ranges, [(7, 7, 49), (8, 8, 101)]);
     }
 
     /// With the cap set, an index built from many small commits ends with segments that hold
