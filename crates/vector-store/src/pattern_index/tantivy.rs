@@ -4140,6 +4140,10 @@ fn collect_matches_ordered(
 /// each in doc id order, and no cursor. The walk stops as soon as the page is full, so a keyword
 /// most rows hold costs a page's worth of candidates, not its postings.
 ///
+/// A match counts only once `key_of` names its row: a row deleted or moved since the last reload
+/// still has a live document, which the table no longer knows. Counted and dropped afterwards, it
+/// would leave the page short, and with no cursor nothing would make up for it.
+///
 /// The budget ends the walk as it ends an ordered one, between two segments or once in
 /// [`BUDGET_CHECK_EVERY`] stored values verified, and the page is what was found by then: shorter
 /// than `limit`, and with no cursor still, so the caller cannot tell it from the last one.
@@ -4147,6 +4151,7 @@ fn collect_matches_unordered(
     state: &PatternIndexState,
     like: &mut LikeQuery,
     limit: usize,
+    key_of: &dyn Fn(PrimaryId) -> Option<PrimaryKey>,
     budget: SearchBudget,
 ) -> anyhow::Result<Vec<PrimaryId>> {
     let searcher = state.reader.searcher();
@@ -4219,7 +4224,7 @@ fn collect_matches_unordered(
                     let primary_id = primary_ids
                         .first(doc_id)
                         .ok_or_else(|| anyhow!("pattern: document {doc_id} has no primary id"))?;
-                    if seen.insert(primary_id) {
+                    if seen.insert(primary_id) && key_of(primary_id.into()).is_some() {
                         ids.push(PrimaryId::from(primary_id));
                     }
                     if ids.len() >= limit {
@@ -4330,6 +4335,8 @@ fn handle_like(
     }
     let limit: usize = (*limit.as_ref()).into();
     let partition_id = find_partition_id(table.read().unwrap().deref(), index_key)?;
+    let key_of =
+        |primary_id: PrimaryId| table.read().unwrap().primary_key(partition_id, primary_id);
     let (primary_ids, next_cursor) = if !backend.orders_results() {
         // One page: the matches have no order a cursor could name a place in.
         if window.cursor.is_some() {
@@ -4349,7 +4356,7 @@ fn handle_like(
             .into());
         }
         (
-            collect_matches_unordered(state, &mut like, limit, budget)?,
+            collect_matches_unordered(state, &mut like, limit, &key_of, budget)?,
             None,
         )
     } else {
@@ -4375,8 +4382,6 @@ fn handle_like(
         } else {
             (window.min_sort_key, window.max_sort_key)
         };
-        let key_of =
-            |primary_id: PrimaryId| table.read().unwrap().primary_key(partition_id, primary_id);
         let sort_window = SortWindow::new(forward, window.cursor, min_first, max_first);
         collect_matches_ordered(state, &mut like, limit, sort_window, &key_of, budget)?
     };
@@ -6946,6 +6951,37 @@ mod tests {
         assert_eq!(search(&sender, "abcde").await, vec![4]);
         let stats = sender.stats(make_index_key()).await.unwrap();
         assert!(stats.walk.store_reads >= 4, "{:?}", stats.walk);
+    }
+
+    /// A match the table no longer knows (a row deleted since the last reload) does not take a
+    /// place on the page: the next match does.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn an_unordered_page_skips_a_row_the_table_no_longer_knows() {
+        let index_id = IndexIdGenerator::new().next(true).unwrap();
+        let partition_id = PartitionId::global(index_id);
+        let mut table = MockTableSearch::new();
+        table
+            .expect_index_id()
+            .returning(move |_index_key| Some(index_id));
+        table
+            .expect_partition_id()
+            .returning(move |_index_key, _restrictions| Some((partition_id, None)));
+        table
+            .expect_primary_key()
+            .returning(|_partition_id, primary_id| {
+                let id = u64::from(primary_id);
+                (id != 1).then(|| bigint_key(id))
+            });
+        let sender = make_sender_for(
+            unordered_options(),
+            Arc::new(RwLock::new(table)),
+            test_layout(),
+        );
+        add_doc(&sender, 1, "abcd").await;
+        add_doc(&sender, 2, "abcd").await;
+        assert_eq!(search_page(&sender, "abcd", 1).await, vec![2]);
     }
 
     /// A segment's primary id column is opened by the first search that reads the segment and
