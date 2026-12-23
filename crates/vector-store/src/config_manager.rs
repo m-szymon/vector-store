@@ -448,6 +448,25 @@ pub async fn load_config(env: impl Fn(&str) -> anyhow::Result<String>) -> anyhow
         config.min_background_share_pct = Some(pct);
     }
 
+    // Indexing gets the workers only while both other classes are at their floors, which floors
+    // summing to 100 never leave room for: under searches and background work both, indexing
+    // would wait for ever. An unset floor counts with its default.
+    let share_pct =
+        |pct: Option<u8>, default: f64| pct.map_or((default * 100.0).round() as u16, u16::from);
+    let search_pct = share_pct(
+        config.min_search_share_pct,
+        crate::worker::DEFAULT_MIN_SEARCH_SHARE,
+    );
+    let background_pct = share_pct(
+        config.min_background_share_pct,
+        crate::worker::DEFAULT_MIN_BACKGROUND_SHARE,
+    );
+    anyhow::ensure!(
+        search_pct + background_pct < 100,
+        "VECTOR_STORE_MIN_SEARCH_SHARE ({search_pct}) and VECTOR_STORE_MIN_BACKGROUND_SHARE \
+         ({background_pct}) leave indexing no share: together they must stay under 100"
+    );
+
     if let Some(budget) = env("VECTOR_STORE_PATTERN_SEARCH_BUDGET")
         .ok()
         .map(|v| v.parse_duration())
@@ -933,6 +952,31 @@ mod tests {
         ] {
             let env = mock_env(HashMap::from([(share, "140".into())]));
             assert!(load_config(env).await.is_err());
+        }
+
+        // Together under 100, an unset one at its default (25 and 10).
+        for (search, background, ok) in [
+            (Some("60"), Some("39"), true),
+            (Some("60"), Some("40"), false),
+            (Some("80"), Some("80"), false),
+            (Some("89"), None, true),
+            (Some("90"), None, false),
+            (None, Some("75"), false),
+        ] {
+            let env = mock_env(
+                [
+                    search.map(|pct| ("VECTOR_STORE_MIN_SEARCH_SHARE", pct.into())),
+                    background.map(|pct| ("VECTOR_STORE_MIN_BACKGROUND_SHARE", pct.into())),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            );
+            assert_eq!(
+                load_config(env).await.is_ok(),
+                ok,
+                "{search:?} {background:?}"
+            );
         }
     }
 
